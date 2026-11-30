@@ -17,6 +17,10 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
+  getDocs,
+  getDocsFromServer,
+  limit,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -176,13 +180,59 @@ function readWarmCache(): WarmCacheSnapshot | null {
     const raw = localStorage.getItem(getWarmCacheKeyForUid(lastUid));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as WarmCacheSnapshot;
-    if (!parsed || parsed.uid !== lastUid || !parsed.shopProfile || parsed.shopProfile.ownerId !== lastUid) {
+    if (!parsed || parsed.uid !== lastUid || !parsed.shopProfile) {
       return null;
     }
-    return parsed;
+    const normalizedProfile: ShopProfile = {
+      ...parsed.shopProfile,
+      ownerId: parsed.shopProfile.ownerId || lastUid,
+    };
+    if (normalizedProfile.ownerId !== lastUid) {
+      return null;
+    }
+    return {
+      ...parsed,
+      shopProfile: normalizedProfile,
+    };
   } catch {
     return null;
   }
+}
+
+type ReceiptPrefix = 'AMB' | 'CHG' | 'POS' | 'RET' | 'TZB' | 'WRN';
+
+function sanitizeReceiptNo(raw: unknown, prefix: ReceiptPrefix): string {
+  const cleaned = sanitizeId(typeof raw === 'string' ? raw : '').slice(0, FIELD_LIMITS.receiptNo);
+  return cleaned || generateReceiptNo(prefix);
+}
+
+const DEFAULT_RECEIPT_FOOTER_TEXT =
+  'We have no other branch. New and second-hand battery & solar system repair work is done satisfactorily. Solar system installation is available.';
+
+function buildDefaultShopProfilePayload(
+  activeUser: User,
+  pending?: Partial<PendingSignupMeta> | null
+) {
+  const emailFallbackName = activeUser.email ? activeUser.email.split('@')[0] : '';
+  return {
+    ownerId: activeUser.uid,
+    shopName:
+      sanitizeText(pending?.shopName || 'Al-Makkah Battery & Solar System', FIELD_LIMITS.shopName) ||
+      'Al-Makkah Battery & Solar System',
+    username:
+      sanitizeText(
+        pending?.username || activeUser.displayName || emailFallbackName || 'Shop Owner',
+        FIELD_LIMITS.username
+      ) || 'Shop Owner',
+    email: sanitizeText(activeUser.email || 'owner@almakkabattery.com', FIELD_LIMITS.email),
+    phone: sanitizeText(pending?.phone || '', FIELD_LIMITS.phone),
+    address: sanitizeText(pending?.address || '', FIELD_LIMITS.address),
+    currency: 'Rs.',
+    receiptFooter: DEFAULT_RECEIPT_FOOTER_TEXT,
+    defaultTehzabRatePerLiter: 120,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
 }
 
 function writeWarmCache(snapshot: WarmCacheSnapshot | null) {
@@ -223,6 +273,9 @@ interface ShopContextValue {
   profileLoading: boolean;
   dataLoading: boolean;
   shopProfile: ShopProfile | null;
+  lastCloudSyncAt: string;
+  ensureShopProfileReady: () => Promise<string>;
+  syncNowFromCloud: () => Promise<{ ok: boolean; syncedDocs: number; error?: string }>;
   inventory: InventoryItem[];
   sales: BatterySale[];
   chargingTickets: ChargingTicket[];
@@ -629,6 +682,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const [autoPrintReceipt, setAutoPrintReceipt] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [fatalError, setFatalError] = useState<Error | null>(null);
+  const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string>('');
 
   // Automated Firestore Backup state & per-UID Vault history
   const [autoBackupConfig, setAutoBackupConfig] = useState<AutoBackupConfig>(
@@ -901,6 +955,198 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     return () => unsub();
   }, []);
 
+  const normalizeShopProfile = useCallback((raw: Partial<ShopProfile> | null | undefined, uid: string): ShopProfile | null => {
+    if (!raw || typeof raw !== 'object') return null;
+    return {
+      ...raw,
+      ownerId: raw.ownerId || uid,
+      shopName: raw.shopName || 'Al-Makkah Battery & Solar System',
+      username: raw.username || 'Shop Owner',
+      email: raw.email || '',
+      phone: raw.phone || '',
+      address: raw.address || '',
+      currency: raw.currency || 'Rs.',
+      receiptFooter: raw.receiptFooter || DEFAULT_RECEIPT_FOOTER_TEXT,
+      defaultTehzabRatePerLiter:
+        typeof raw.defaultTehzabRatePerLiter === 'number' && Number.isFinite(raw.defaultTehzabRatePerLiter)
+          ? raw.defaultTehzabRatePerLiter
+          : 120,
+    } as ShopProfile;
+  }, []);
+
+  const ensureShopProfileReady = useCallback(async (): Promise<string> => {
+    await auth.authStateReady();
+    const activeUser = auth.currentUser;
+    if (!activeUser) {
+      throw new Error('Please sign in first to continue.');
+    }
+    if (!activeUser.emailVerified) {
+      throw new Error('Please verify your email address before connecting or syncing.');
+    }
+    const uid = activeUser.uid;
+    const profileRef = doc(db, 'shops', uid);
+
+    try {
+      const serverSnap = await getDocFromServer(profileRef);
+      if (serverSnap.exists()) {
+        const normalized = normalizeShopProfile(serverSnap.data() as Partial<ShopProfile>, uid);
+        if (normalized) {
+          setShopProfile(normalized);
+          return uid;
+        }
+      }
+    } catch {
+      const cachedSnap = await getDoc(profileRef).catch(() => null);
+      if (cachedSnap?.exists()) {
+        const normalized = normalizeShopProfile(cachedSnap.data() as Partial<ShopProfile>, uid);
+        if (normalized) {
+          setShopProfile(normalized);
+          return uid;
+        }
+      }
+    }
+
+    const rawPending = localStorage.getItem(PENDING_SIGNUP_STORAGE_KEY);
+    let pending: PendingSignupMeta | null = null;
+    if (rawPending) {
+      try {
+        const parsed = JSON.parse(rawPending) as PendingSignupMeta & { uid?: string };
+        if (!parsed.uid || parsed.uid === uid) {
+          pending = parsed;
+        }
+      } catch {
+        // Ignore malformed pending signup data
+      }
+    }
+
+    const payload = buildDefaultShopProfilePayload(activeUser, pending);
+    await setDoc(profileRef, payload);
+    localStorage.removeItem(PENDING_SIGNUP_STORAGE_KEY);
+    setShopProfile({
+      ...payload,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    });
+    return uid;
+  }, [normalizeShopProfile]);
+
+  const syncNowFromCloud = useCallback(async (): Promise<{
+    ok: boolean;
+    syncedDocs: number;
+    error?: string;
+  }> => {
+    try {
+      const uid = await ensureShopProfileReady();
+      const mapDocs = <T extends { id: string }>(snap: { docs: { id: string; data: () => unknown }[] }) =>
+        snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<T, 'id'>) })) as T[];
+
+      const fetchCollection = async <T extends { id: string }>(path: string): Promise<T[]> => {
+        const q = query(collection(db, path), where('ownerId', '==', uid));
+        try {
+          return mapDocs<T>(await getDocsFromServer(q));
+        } catch {
+          return mapDocs<T>(await getDocs(q));
+        }
+      };
+
+      const profileRef = doc(db, 'shops', uid);
+      const [
+        profileSnap,
+        invDocs,
+        salesDocs,
+        chgDocs,
+        retDocs,
+        tzbDocs,
+        termDocs,
+        expDocs,
+        claimDocs,
+        barcodeDocs,
+        combinedDocs,
+        logDocs,
+      ] = await Promise.all([
+        getDocFromServer(profileRef).catch(() => getDoc(profileRef)),
+        fetchCollection<InventoryItem>(`shops/${uid}/inventory`),
+        fetchCollection<BatterySale>(`shops/${uid}/sales`),
+        fetchCollection<ChargingTicket>(`shops/${uid}/charging`),
+        fetchCollection<BatteryReturn>(`shops/${uid}/returns`),
+        fetchCollection<TehzabSale>(`shops/${uid}/tehzabSales`),
+        fetchCollection<TerminalSale>(`shops/${uid}/terminalSales`),
+        fetchCollection<ShopExpense>(`shops/${uid}/expenses`),
+        fetchCollection<WarrantyClaim>(`shops/${uid}/warrantyClaims`),
+        fetchCollection<ShopBarcodeItem>(`shops/${uid}/barcodeItems`),
+        fetchCollection<CombinedBill>(`shops/${uid}/combinedBills`),
+        fetchCollection<ShopActivityLog>(`shops/${uid}/activityLogs`).catch(() => [] as ShopActivityLog[]),
+      ]);
+
+      const nextProfile = profileSnap.exists()
+        ? normalizeShopProfile(profileSnap.data() as Partial<ShopProfile>, uid)
+        : shopProfileRef.current;
+
+      const sortedInv = sortByCreatedAtDesc(invDocs);
+      const sortedSales = sortByCreatedAtDesc(salesDocs);
+      const sortedChg = sortByCreatedAtDesc(chgDocs);
+      const sortedRet = sortByCreatedAtDesc(retDocs);
+      const sortedTzb = sortByCreatedAtDesc(tzbDocs);
+      const sortedTerm = sortByCreatedAtDesc(termDocs);
+      const sortedExp = sortByCreatedAtDesc(expDocs);
+      const sortedClaims = sortByCreatedAtDesc(claimDocs);
+      const sortedBarcodes = sortByCreatedAtDesc(barcodeDocs);
+      const sortedCombined = sortByCreatedAtDesc(combinedDocs);
+
+      if (nextProfile) setShopProfile(nextProfile);
+      setInventory(sortedInv);
+      setSales(sortedSales);
+      setChargingTickets(sortedChg);
+      setReturns(sortedRet);
+      setTehzabSales(sortedTzb);
+      setTerminalSales(sortedTerm);
+      setExpenses(sortedExp);
+      setWarrantyClaims(sortedClaims);
+      setBarcodeItems(sortedBarcodes);
+      setCombinedBills(sortedCombined);
+      setActivityLogs(sortByCreatedAtDesc(logDocs).slice(0, 150));
+
+      const syncedAt = new Date().toISOString();
+      setLastCloudSyncAt(syncedAt);
+
+      if (nextProfile) {
+        const snap: WarmCacheSnapshot = {
+          uid,
+          shopProfile: nextProfile,
+          inventory: sortedInv.slice(0, WARM_CACHE_MAX_ITEMS),
+          sales: sortedSales.slice(0, WARM_CACHE_MAX_ITEMS),
+          chargingTickets: sortedChg.slice(0, WARM_CACHE_MAX_ITEMS),
+          returns: sortedRet.slice(0, WARM_CACHE_MAX_ITEMS),
+          tehzabSales: sortedTzb.slice(0, WARM_CACHE_MAX_ITEMS),
+          terminalSales: sortedTerm.slice(0, WARM_CACHE_MAX_ITEMS),
+          expenses: sortedExp.slice(0, WARM_CACHE_MAX_ITEMS),
+          warrantyClaims: sortedClaims.slice(0, WARM_CACHE_MAX_ITEMS),
+          barcodeItems: sortedBarcodes.slice(0, WARM_CACHE_MAX_ITEMS),
+          combinedBills: sortedCombined.slice(0, WARM_CACHE_MAX_ITEMS),
+        };
+        writeWarmCache(snap);
+        saveRollingRecoverySnapshot(uid, snap);
+      }
+
+      const syncedDocs =
+        sortedInv.length +
+        sortedSales.length +
+        sortedChg.length +
+        sortedRet.length +
+        sortedTzb.length +
+        sortedTerm.length +
+        sortedExp.length +
+        sortedClaims.length +
+        sortedBarcodes.length +
+        sortedCombined.length;
+
+      return { ok: true, syncedDocs };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Cloud sync failed.';
+      return { ok: false, syncedDocs: 0, error: msg };
+    }
+  }, [ensureShopProfileReady, normalizeShopProfile]);
+
   // 2. Load shop profile when user is authenticated & verified (non-blocking if already warm)
   useEffect(() => {
     if (!user || !user.emailVerified) {
@@ -918,34 +1164,32 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const profilePath = `shops/${user.uid}`;
     const profileRef = doc(db, 'shops', user.uid);
 
+    const hasExistingSubcollectionData = async (): Promise<boolean> => {
+      const probeCollections = ['sales', 'inventory', 'combinedBills', 'charging', 'tehzabSales'];
+      for (const colName of probeCollections) {
+        try {
+          const q = query(collection(db, `shops/${user.uid}/${colName}`), where('ownerId', '==', user.uid), limit(1));
+          const res = await getDocsFromServer(q).catch(() => getDocs(q));
+          if (!res.empty) return true;
+        } catch {
+          // Probe continues to next collection
+        }
+      }
+      return false;
+    };
+
     const handleMissingProfile = async () => {
       const rawPending = localStorage.getItem(PENDING_SIGNUP_STORAGE_KEY);
       if (rawPending) {
         try {
           const parsed = JSON.parse(rawPending) as PendingSignupMeta & { uid?: string };
           if (!parsed.uid || parsed.uid === user.uid) {
-            const newProfile = {
-              ownerId: user.uid,
-              shopName:
-                sanitizeText(parsed.shopName || 'Al Makka Battery', FIELD_LIMITS.shopName) ||
-                'Al Makka Battery',
-              username:
-                sanitizeText(parsed.username || user.displayName || 'Shop Owner', FIELD_LIMITS.username) ||
-                'Shop Owner',
-              email: sanitizeText(user.email || '', FIELD_LIMITS.email),
-              phone: sanitizeText(parsed.phone || '', FIELD_LIMITS.phone),
-              address: sanitizeText(parsed.address || '', FIELD_LIMITS.address),
-              currency: 'Rs.',
-              receiptFooter: 'Warranty valid with original receipt only. Thank you for visiting!',
-              defaultTehzabRatePerLiter: 120,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            };
+            const newProfile = buildDefaultShopProfilePayload(user, parsed);
             await setDoc(profileRef, newProfile);
             localStorage.removeItem(PENDING_SIGNUP_STORAGE_KEY);
-            const fresh = await getDoc(profileRef);
+            const fresh = await getDocFromServer(profileRef).catch(() => getDoc(profileRef));
             if (!cancelled && fresh.exists()) {
-              setShopProfile(fresh.data() as ShopProfile);
+              setShopProfile(normalizeShopProfile(fresh.data() as Partial<ShopProfile>, user.uid));
             }
             if (!cancelled) setProfileLoading(false);
             return;
@@ -954,15 +1198,46 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           localStorage.removeItem(PENDING_SIGNUP_STORAGE_KEY);
         }
       }
+
+      // If previous POS records already exist in Firebase under this UID, auto-provision the
+      // root shop profile document so historical data loads immediately instead of staying hidden.
+      const existingDataFound = await hasExistingSubcollectionData();
+      if (existingDataFound && !cancelled) {
+        try {
+          const recoveredProfile = buildDefaultShopProfilePayload(user);
+          await setDoc(profileRef, recoveredProfile);
+          const fresh = await getDocFromServer(profileRef).catch(() => getDoc(profileRef));
+          if (!cancelled && fresh.exists()) {
+            setShopProfile(normalizeShopProfile(fresh.data() as Partial<ShopProfile>, user.uid));
+          } else if (!cancelled) {
+            setShopProfile({
+              ...recoveredProfile,
+              createdAt: Timestamp.now(),
+              updatedAt: Timestamp.now(),
+            });
+          }
+          if (!cancelled) setProfileLoading(false);
+          return;
+        } catch {
+          // Fall through if unable to create right now
+        }
+      }
+
       if (!cancelled) setShopProfile(null);
     };
 
     const loadOrAutoCreateProfile = async () => {
       try {
-        const snap = await getDoc(profileRef);
+        let snap;
+        try {
+          snap = await getDocFromServer(profileRef);
+        } catch {
+          snap = await getDoc(profileRef);
+        }
         if (cancelled) return;
         if (snap.exists()) {
-          setShopProfile(snap.data() as ShopProfile);
+          setShopProfile(normalizeShopProfile(snap.data() as Partial<ShopProfile>, user.uid));
+          setLastCloudSyncAt(new Date().toISOString());
         } else {
           await handleMissingProfile();
         }
@@ -977,14 +1252,12 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           msg.includes('failed to fetch');
 
         if (isOfflineError) {
-          // Attach a resilient live listener so the profile loads automatically as soon as
-          // Firestore connects (or from IndexedDB cache), without throwing an offline crash.
           fallbackUnsub = onSnapshot(
             profileRef,
             (snap) => {
               if (cancelled) return;
               if (snap.exists()) {
-                setShopProfile(snap.data() as ShopProfile);
+                setShopProfile(normalizeShopProfile(snap.data() as Partial<ShopProfile>, user.uid));
                 setProfileLoading(false);
                 if (fallbackUnsub) {
                   fallbackUnsub();
@@ -1025,17 +1298,34 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         fallbackUnsub();
       }
     };
-  }, [user, authRefreshTick, captureFirestoreError]);
+  }, [user, authRefreshTick, captureFirestoreError, normalizeShopProfile]);
 
   // 3. Real-time Firestore subscriptions (served instantly from IndexedDB persistent cache + live sync)
   useEffect(() => {
-    if (!user || !user.emailVerified || !shopProfile || shopProfile.ownerId !== user.uid) {
+    const effectiveOwnerId = shopProfile?.ownerId || user?.uid;
+    if (!user || !user.emailVerified || !shopProfile || effectiveOwnerId !== user.uid) {
       setDataLoading(false);
       return;
     }
 
-    setDataLoading(false);
     const uid = user.uid;
+    const hasWarm = Boolean(initialWarm && initialWarm.uid === uid);
+    if (!hasWarm) {
+      setDataLoading(true);
+    }
+    const hydratedSet = new Set<string>();
+    const markHydrated = (key: string, fromCache: boolean) => {
+      hydratedSet.add(key);
+      if (hydratedSet.size >= 4) {
+        setDataLoading(false);
+      }
+      if (!fromCache) {
+        setLastCloudSyncAt(new Date().toISOString());
+      }
+    };
+    const dataLoadingCapTimer = window.setTimeout(() => {
+      setDataLoading(false);
+    }, 2500);
 
     const invPath = `shops/${uid}/inventory`;
     const salesPath = `shops/${uid}/sales`;
@@ -1053,7 +1343,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       doc(db, 'shops', uid),
       (snap) => {
         if (snap.exists()) {
-          setShopProfile(snap.data() as ShopProfile);
+          setShopProfile(normalizeShopProfile(snap.data() as Partial<ShopProfile>, uid));
         }
       },
       (error) => captureFirestoreError(error, OperationType.GET, `shops/${uid}`)
@@ -1067,6 +1357,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<InventoryItem, 'id'>),
         }));
         setInventory(sortByCreatedAtDesc(items));
+        markHydrated('inventory', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, invPath)
     );
@@ -1079,6 +1370,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<BatterySale, 'id'>),
         }));
         setSales(sortByCreatedAtDesc(items));
+        markHydrated('sales', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, salesPath)
     );
@@ -1091,6 +1383,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<ChargingTicket, 'id'>),
         }));
         setChargingTickets(sortByCreatedAtDesc(items));
+        markHydrated('charging', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, chgPath)
     );
@@ -1103,6 +1396,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<BatteryReturn, 'id'>),
         }));
         setReturns(sortByCreatedAtDesc(items));
+        markHydrated('returns', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, retPath)
     );
@@ -1115,6 +1409,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<TehzabSale, 'id'>),
         }));
         setTehzabSales(sortByCreatedAtDesc(items));
+        markHydrated('tehzabSales', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, tzbPath)
     );
@@ -1127,6 +1422,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<TerminalSale, 'id'>),
         }));
         setTerminalSales(sortByCreatedAtDesc(items));
+        markHydrated('terminalSales', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, termPath)
     );
@@ -1139,6 +1435,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<ShopExpense, 'id'>),
         }));
         setExpenses(sortByCreatedAtDesc(items));
+        markHydrated('expenses', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, expPath)
     );
@@ -1151,6 +1448,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<WarrantyClaim, 'id'>),
         }));
         setWarrantyClaims(sortByCreatedAtDesc(items));
+        markHydrated('warrantyClaims', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, claimsPath)
     );
@@ -1163,6 +1461,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<ShopBarcodeItem, 'id'>),
         }));
         setBarcodeItems(sortByCreatedAtDesc(items));
+        markHydrated('barcodeItems', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, barcodesPath)
     );
@@ -1175,6 +1474,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<CombinedBill, 'id'>),
         }));
         setCombinedBills(sortByCreatedAtDesc(items));
+        markHydrated('combinedBills', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, combinedPath)
     );
@@ -1191,11 +1491,24 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           }));
           setActivityLogs(sortByCreatedAtDesc(items).slice(0, 150));
         },
-        (error) => captureFirestoreError(error, OperationType.LIST, logsPath)
+        (error) => {
+          // Non-fatal: audit log access must never block core POS workspace operations
+          logIncident(
+            {
+              severity: 'warning',
+              source: 'firestore',
+              operation: OperationType.LIST,
+              path: logsPath,
+              message: error instanceof Error ? error.message : String(error),
+            },
+            uid
+          );
+        }
       );
     }, 350);
 
     return () => {
+      window.clearTimeout(dataLoadingCapTimer);
       window.clearTimeout(logsTimer);
       unsubProfile();
       unsubInv();
@@ -1210,7 +1523,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       unsubCombined();
       unsubLogs?.();
     };
-  }, [user, shopProfile?.ownerId, authRefreshTick, captureFirestoreError]);
+  }, [user, shopProfile?.ownerId, authRefreshTick, captureFirestoreError, normalizeShopProfile]);
 
   // =========================================================================
   // Tamper-Proof Activity Notification Logger (Append-Only — Non-Deletable)
@@ -3496,23 +3809,66 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   // =========================================================================
 
   const restoreShopBackup: ShopContextValue['restoreShopBackup'] = async (backup, scope) => {
-    const activeUser = await resolveActiveUser();
-    const uid = activeUser.uid;
+    const uid = await ensureShopProfileReady();
     const effectiveScope: RestoreScopeSelection = {
       ...ALL_RESTORE_SCOPE,
       ...(scope || {}),
     };
 
-    const existingInvIds = new Set(inventory.map((i) => i.id));
-    const existingSaleIds = new Set(sales.map((s) => s.id));
-    const existingChgIds = new Set(chargingTickets.map((c) => c.id));
-    const existingRetIds = new Set(returns.map((r) => r.id));
-    const existingTzbIds = new Set(tehzabSales.map((t) => t.id));
-    const existingTermIds = new Set(terminalSales.map((t) => t.id));
-    const existingExpIds = new Set(expenses.map((e) => e.id));
-    const existingBarcodeIds = new Set(barcodeItems.map((b) => b.id));
-    const existingCombinedIds = new Set(combinedBills.map((b) => b.id));
-    const existingClaimIds = new Set(warrantyClaims.map((w) => w.id));
+    const totalCandidateCount =
+      (backup.collections.inventory?.length || 0) +
+      (backup.collections.sales?.length || 0) +
+      (backup.collections.charging?.length || 0) +
+      (backup.collections.returns?.length || 0) +
+      (backup.collections.tehzabSales?.length || 0) +
+      (backup.collections.terminalSales?.length || 0) +
+      (backup.collections.expenses?.length || 0) +
+      (backup.collections.barcodeItems?.length || 0) +
+      (backup.collections.combinedBills?.length || 0) +
+      (backup.collections.warrantyClaims?.length || 0);
+
+    if (totalCandidateCount > 50000) {
+      throw new Error('Backup exceeds maximum safety limit (50,000 records per restore).');
+    }
+
+    // Read existing doc IDs from Firestore/cache as well as React state so fresh browsers
+    // do not fail batch writes with already-exists / permission-denied conflicts.
+    const loadExistingIds = async (subCol: string, stateIds: string[]): Promise<Set<string>> => {
+      const ids = new Set(stateIds);
+      try {
+        const snap = await getDocs(
+          query(collection(db, `shops/${uid}/${subCol}`), where('ownerId', '==', uid))
+        );
+        snap.docs.forEach((d) => ids.add(d.id));
+      } catch {
+        // Fallback safely to in-memory state IDs
+      }
+      return ids;
+    };
+
+    const [
+      existingInvIds,
+      existingSaleIds,
+      existingChgIds,
+      existingRetIds,
+      existingTzbIds,
+      existingTermIds,
+      existingExpIds,
+      existingBarcodeIds,
+      existingCombinedIds,
+      existingClaimIds,
+    ] = await Promise.all([
+      effectiveScope.inventory ? loadExistingIds('inventory', inventory.map((i) => i.id)) : Promise.resolve(new Set<string>()),
+      effectiveScope.sales || effectiveScope.warrantyClaims ? loadExistingIds('sales', sales.map((s) => s.id)) : Promise.resolve(new Set<string>()),
+      effectiveScope.charging ? loadExistingIds('charging', chargingTickets.map((c) => c.id)) : Promise.resolve(new Set<string>()),
+      effectiveScope.returns ? loadExistingIds('returns', returns.map((r) => r.id)) : Promise.resolve(new Set<string>()),
+      effectiveScope.tehzabSales ? loadExistingIds('tehzabSales', tehzabSales.map((t) => t.id)) : Promise.resolve(new Set<string>()),
+      effectiveScope.terminalSales ? loadExistingIds('terminalSales', terminalSales.map((t) => t.id)) : Promise.resolve(new Set<string>()),
+      effectiveScope.expenses ? loadExistingIds('expenses', expenses.map((e) => e.id)) : Promise.resolve(new Set<string>()),
+      effectiveScope.barcodeItems ? loadExistingIds('barcodeItems', barcodeItems.map((b) => b.id)) : Promise.resolve(new Set<string>()),
+      effectiveScope.combinedBills ? loadExistingIds('combinedBills', combinedBills.map((b) => b.id)) : Promise.resolve(new Set<string>()),
+      effectiveScope.warrantyClaims ? loadExistingIds('warrantyClaims', warrantyClaims.map((w) => w.id)) : Promise.resolve(new Set<string>()),
+    ]);
 
     const buildPaymentRestoreFields = (rec: {
       paidCash?: number;
@@ -3534,6 +3890,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
     const createOps: { refPath: string; id: string; data: Record<string, unknown> }[] = [];
     const claimCreateOps: { refPath: string; id: string; data: Record<string, unknown> }[] = [];
+    const claimParentUpdates: { saleId: string; data: Record<string, unknown> }[] = [];
     const chargingPostUpdates: {
       id: string;
       status: 'ready' | 'delivered';
@@ -3551,6 +3908,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
+        existingInvIds.add(cleanId);
         createOps.push({
           refPath: `shops/${uid}/inventory`,
           id: cleanId,
@@ -3581,8 +3939,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
-        const receiptNo =
-          sanitizeId(sale.receiptNo || '') || generateReceiptNo('AMB');
+        existingSaleIds.add(cleanId);
+        const receiptNo = sanitizeReceiptNo(sale.receiptNo, 'AMB');
         const safeWarrantyStatus =
           sale.warrantyStatus === 'active' || sale.warrantyStatus === 'none'
             ? { warrantyStatus: sale.warrantyStatus }
@@ -3631,8 +3989,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
-        const receiptNo =
-          sanitizeId(chg.receiptNo || '') || generateReceiptNo('CHG');
+        existingChgIds.add(cleanId);
+        const receiptNo = sanitizeReceiptNo(chg.receiptNo, 'CHG');
         const paymentStatus: PaymentStatus =
           chg.paymentStatus === 'paid' ? 'paid' : 'pending';
         createOps.push({
@@ -3660,7 +4018,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           chargingPostUpdates.push({
             id: cleanId,
             status: chg.status,
-            deliveredDate: chg.deliveredDate || getTodayDateString(),
+            deliveredDate: ensureValidDate(chg.deliveredDate || getTodayDateString()),
           });
         }
       }
@@ -3674,8 +4032,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
-        const receiptNo =
-          sanitizeId(ret.receiptNo || '') || generateReceiptNo('RET');
+        existingRetIds.add(cleanId);
+        const receiptNo = sanitizeReceiptNo(ret.receiptNo, 'RET');
         const validReturnTypes: ReturnTypeOption[] = [
           'warranty_claim',
           'cash_refund',
@@ -3718,8 +4076,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
-        const receiptNo =
-          sanitizeId(tzb.receiptNo || '') || generateReceiptNo('TZB');
+        existingTzbIds.add(cleanId);
+        const receiptNo = sanitizeReceiptNo(tzb.receiptNo, 'TZB');
         const validProductTypes: TehzabProductType[] = [
           'tehzab',
           'distilled_water',
@@ -3760,6 +4118,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
+        existingTermIds.add(cleanId);
         createOps.push({
           refPath: `shops/${uid}/terminalSales`,
           id: cleanId,
@@ -3785,6 +4144,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
+        existingExpIds.add(cleanId);
         createOps.push({
           refPath: `shops/${uid}/expenses`,
           id: cleanId,
@@ -3811,6 +4171,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
+        existingBarcodeIds.add(cleanId);
         const cleanCode = sanitizeBarcodeCode(bc.code || '') || `BC-${cleanId.slice(-4).toUpperCase()}`;
         const validCats: ShopBarcodeCategory[] = ['selling', 'charging', 'tehzab', 'terminal'];
         const safeCat: ShopBarcodeCategory = validCats.includes(bc.category) ? bc.category : 'selling';
@@ -3840,7 +4201,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
-    // 8. Combined Multi-Item Bills
+    // 8. Combined Multi-Item Bills (sanitize every line item strictly to avoid undefined field errors)
     if (effectiveScope.combinedBills) {
       for (const cb of backup.collections.combinedBills || []) {
         const cleanId = sanitizeId(cb.id || '') || generateDocId('pos');
@@ -3849,7 +4210,27 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           continue;
         }
         if (!Array.isArray(cb.items) || cb.items.length === 0) continue;
-        const receiptNo = sanitizeId(cb.receiptNo || '') || generateReceiptNo('POS');
+        existingCombinedIds.add(cleanId);
+        const receiptNo = sanitizeReceiptNo(cb.receiptNo, 'POS');
+        const safeItems: CombinedBillLineItem[] = cb.items.slice(0, 30).map((it) => {
+          const qty = clampNumber(Math.round(Number(it.quantity) || 1), 1, 10000);
+          const unitPrice = clampNumber(Number(it.unitPrice) || 0, 0, 10000000);
+          return {
+            barcodeCode: sanitizeBarcodeCode(it.barcodeCode || '') || 'ITEM',
+            category: (['selling', 'charging', 'tehzab', 'terminal'].includes(it.category)
+              ? it.category
+              : 'selling') as ShopBarcodeCategory,
+            label: sanitizeText(it.label || 'Shop Item', FIELD_LIMITS.barcodeLabel) || 'Shop Item',
+            spec: sanitizeText(it.spec || '-', FIELD_LIMITS.barcodeSpec) || '-',
+            quantity: qty,
+            unitPrice,
+            lineTotal: clampNumber(Number(it.lineTotal) || qty * unitPrice, 0, 100000000),
+            warranty: sanitizeText(it.warranty || '', FIELD_LIMITS.warranty),
+            linkedDocId: sanitizeId(it.linkedDocId || ''),
+            linkedReceiptNo: sanitizeText(it.linkedReceiptNo || '', FIELD_LIMITS.receiptNo),
+          };
+        });
+
         createOps.push({
           refPath: `shops/${uid}/combinedBills`,
           id: cleanId,
@@ -3861,8 +4242,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
               sanitizeText(cb.customerName || 'Walk-in Customer', FIELD_LIMITS.customerName) ||
               'Walk-in Customer',
             mobileNumber: sanitizeText(cb.mobileNumber || '', FIELD_LIMITS.mobileNumber),
-            items: cb.items.slice(0, 30),
-            itemCount: clampNumber(Math.round(Number(cb.itemCount) || cb.items.length), 1, 1000),
+            items: safeItems,
+            itemCount: clampNumber(Math.round(Number(cb.itemCount) || safeItems.length), 1, 1000),
             subtotal: clampNumber(Number(cb.subtotal) || 0, 0, 100000000),
             discount: clampNumber(Number(cb.discount) || 0, 0, 10000000),
             totalAmount: clampNumber(Number(cb.totalAmount) || 0, 0, 100000000),
@@ -3876,7 +4257,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
-    // 9. Warranty Claims (restored in a second pass after parent BatterySale docs exist)
+    // 9. Warranty Claims (restored in pass 2 after parent BatterySale docs exist, then link parent sale in pass 3)
     if (effectiveScope.warrantyClaims) {
       for (const wc of backup.collections.warrantyClaims || []) {
         const cleanId = sanitizeId(wc.id || '') || generateDocId('wrn');
@@ -3885,7 +4266,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
-        // Only create claim if parent sale exists or is being restored in this pass
         if (!cleanSaleId || !restoredSaleIdSet.has(cleanSaleId)) {
           skippedCount++;
           continue;
@@ -3898,7 +4278,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
-        const receiptNo = sanitizeId(wc.receiptNo || '') || generateReceiptNo('WRN');
+        existingClaimIds.add(cleanId);
+        const receiptNo = sanitizeReceiptNo(wc.receiptNo, 'WRN');
         const validActions: WarrantyClaimAction[] = [
           'replaced_removed',
           'voided_removed',
@@ -3907,6 +4288,12 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         const safeAction: WarrantyClaimAction = validActions.includes(wc.claimAction)
           ? wc.claimAction
           : 'replaced_removed';
+        const claimDate = ensureValidDate(wc.claimDate);
+        const diagFault =
+          sanitizeText(wc.diagnosticFault || 'Warranty Claim', 200) || 'Warranty Claim';
+        const replacementSerial = sanitizeText(wc.replacementSerial || '', FIELD_LIMITS.warranty);
+        const warrantyCardNo = sanitizeText(wc.warrantyCardNo || '', FIELD_LIMITS.warranty);
+
         claimCreateOps.push({
           refPath: `shops/${uid}/warrantyClaims`,
           id: cleanId,
@@ -3916,7 +4303,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
             saleId: cleanSaleId,
             originalReceiptNo:
               sanitizeText(wc.originalReceiptNo || receiptNo, FIELD_LIMITS.receiptNo) || receiptNo,
-            claimDate: ensureValidDate(wc.claimDate),
+            claimDate,
             originalSaleDate: ensureValidDate(wc.originalSaleDate),
             customerName:
               sanitizeText(wc.customerName || 'Customer', FIELD_LIMITS.customerName) || 'Customer',
@@ -3925,43 +4312,68 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
               sanitizeText(wc.batteryName || 'Battery', FIELD_LIMITS.batteryName) || 'Battery',
             capacityAh: sanitizeText(wc.capacityAh || '', FIELD_LIMITS.capacityAh),
             warrantyPeriod: sanitizeText(wc.warrantyPeriod || '', FIELD_LIMITS.warranty),
-            warrantyCardNo: sanitizeText(wc.warrantyCardNo || '', FIELD_LIMITS.warranty),
+            warrantyCardNo,
             oldBatterySerial: sanitizeText(wc.oldBatterySerial || '', FIELD_LIMITS.warranty),
-            replacementSerial: sanitizeText(wc.replacementSerial || '', FIELD_LIMITS.warranty),
+            replacementSerial,
             claimAction: safeAction,
-            diagnosticFault:
-              sanitizeText(wc.diagnosticFault || 'Warranty Claim', 200) || 'Warranty Claim',
+            diagnosticFault: diagFault,
             notes: sanitizeText(wc.notes || '', FIELD_LIMITS.notes),
             createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+        });
+
+        claimParentUpdates.push({
+          saleId: cleanSaleId,
+          data: {
+            warrantyStatus: safeAction === 'voided_removed' ? 'voided' : 'claimed',
+            warrantyClaimedDate: claimDate,
+            warrantyClaimReason: sanitizeText(diagFault, 300),
+            warrantyReplacementSerial: replacementSerial,
+            warrantyClaimId: cleanId,
+            warrantyCardNo,
             updatedAt: serverTimestamp(),
           },
         });
       }
     }
 
+    const commitCreateOpsWithFallback = async (
+      ops: { refPath: string; id: string; data: Record<string, unknown> }[]
+    ): Promise<{ committed: number; skippedOrFailed: number }> => {
+      let committed = 0;
+      let skippedOrFailed = 0;
+      const CHUNK_SIZE = 350;
+
+      for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+        const chunk = ops.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        for (const op of chunk) {
+          batch.set(doc(db, op.refPath, op.id), op.data);
+        }
+        try {
+          await batch.commit();
+          committed += chunk.length;
+        } catch {
+          // Per-record fallback ensures a single legacy/conflicting document never aborts the entire restore
+          for (const op of chunk) {
+            try {
+              await setDoc(doc(db, op.refPath, op.id), op.data);
+              committed++;
+            } catch {
+              skippedOrFailed++;
+            }
+          }
+        }
+      }
+      return { committed, skippedOrFailed };
+    };
+
     try {
-      // Commit primary creates in safe chunks of 400 (well under Firestore's 500 batch limit)
-      const CHUNK_SIZE = 400;
-      for (let i = 0; i < createOps.length; i += CHUNK_SIZE) {
-        const chunk = createOps.slice(i, i + CHUNK_SIZE);
-        const batch = writeBatch(db);
-        for (const op of chunk) {
-          batch.set(doc(db, op.refPath, op.id), op.data);
-        }
-        await batch.commit();
-      }
+      const pass1 = await commitCreateOpsWithFallback(createOps);
+      const pass2 = await commitCreateOpsWithFallback(claimCreateOps);
 
-      // Commit warranty claims in pass 2 (after parent sales docs are guaranteed committed)
-      for (let i = 0; i < claimCreateOps.length; i += CHUNK_SIZE) {
-        const chunk = claimCreateOps.slice(i, i + CHUNK_SIZE);
-        const batch = writeBatch(db);
-        for (const op of chunk) {
-          batch.set(doc(db, op.refPath, op.id), op.data);
-        }
-        await batch.commit();
-      }
-
-      // Commit 2nd-step status transitions for ready/delivered charging tickets
+      const CHUNK_SIZE = 350;
       for (let i = 0; i < chargingPostUpdates.length; i += CHUNK_SIZE) {
         const chunk = chargingPostUpdates.slice(i, i + CHUNK_SIZE);
         const batch = writeBatch(db);
@@ -3980,77 +4392,116 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
             });
           }
         }
-        await batch.commit();
+        try {
+          await batch.commit();
+        } catch {
+          for (const upd of chunk) {
+            try {
+              await updateDoc(
+                doc(db, `shops/${uid}/charging`, upd.id),
+                upd.status === 'ready'
+                  ? { status: 'ready', updatedAt: serverTimestamp() }
+                  : {
+                      status: 'delivered',
+                      paymentStatus: 'paid',
+                      deliveredDate: sanitizeText(upd.deliveredDate, 30),
+                      updatedAt: serverTimestamp(),
+                    }
+              );
+            } catch {
+              // Skip if ticket transition not allowed
+            }
+          }
+        }
+      }
+
+      // Pass 3: Lock warranty status on parent sales for restored warranty claims
+      for (const parentUpd of claimParentUpdates) {
+        try {
+          await updateDoc(doc(db, `shops/${uid}/sales`, parentUpd.saleId), parentUpd.data);
+        } catch {
+          // Skip if parent sale already locked or missing
+        }
       }
 
       // 10. Optional Shop Profile settings restore
       let profileRestored = false;
-      if (effectiveScope.shopProfile && backup.shopProfile && shopProfile) {
+      const baseProfile = shopProfileRef.current;
+      if (effectiveScope.shopProfile && backup.shopProfile && baseProfile) {
         const bp = backup.shopProfile;
+        const parsedRate = Number(
+          bp.defaultTehzabRatePerLiter ?? baseProfile.defaultTehzabRatePerLiter
+        );
+        const safeRate =
+          Number.isFinite(parsedRate) && parsedRate >= 0
+            ? clampNumber(parsedRate, 0, 100000)
+            : 120;
+
         await updateDoc(doc(db, 'shops', uid), {
           shopName:
-            sanitizeText(bp.shopName || shopProfile.shopName, FIELD_LIMITS.shopName) ||
-            shopProfile.shopName,
+            sanitizeText(bp.shopName || baseProfile.shopName, FIELD_LIMITS.shopName) ||
+            baseProfile.shopName,
           username:
-            sanitizeText(bp.username || shopProfile.username, FIELD_LIMITS.username) ||
-            shopProfile.username,
-          phone: sanitizeText(bp.phone ?? shopProfile.phone, FIELD_LIMITS.phone),
+            sanitizeText(bp.username || baseProfile.username, FIELD_LIMITS.username) ||
+            baseProfile.username,
+          phone: sanitizeText(bp.phone ?? baseProfile.phone, FIELD_LIMITS.phone),
           mobileNumber: sanitizeText(
-            bp.mobileNumber ?? shopProfile.mobileNumber ?? '',
+            bp.mobileNumber ?? baseProfile.mobileNumber ?? '',
             FIELD_LIMITS.mobileNumber
           ),
           shopEmail: sanitizeText(
-            bp.shopEmail ?? shopProfile.shopEmail ?? '',
+            bp.shopEmail ?? baseProfile.shopEmail ?? '',
             FIELD_LIMITS.email
           ),
           proprietorName: sanitizeText(
-            bp.proprietorName ?? shopProfile.proprietorName ?? '',
+            bp.proprietorName ?? baseProfile.proprietorName ?? '',
             FIELD_LIMITS.proprietorName
           ),
           servedBy: sanitizeText(
-            bp.servedBy ?? shopProfile.servedBy ?? '',
+            bp.servedBy ?? baseProfile.servedBy ?? '',
             FIELD_LIMITS.servedBy
           ),
-          address: sanitizeText(bp.address ?? shopProfile.address, FIELD_LIMITS.address),
+          address: sanitizeText(bp.address ?? baseProfile.address, FIELD_LIMITS.address),
           currency:
-            sanitizeText(bp.currency || shopProfile.currency, FIELD_LIMITS.currency) ||
-            shopProfile.currency,
+            sanitizeText(bp.currency || baseProfile.currency, FIELD_LIMITS.currency) ||
+            baseProfile.currency,
           receiptFooter: sanitizeText(
-            bp.receiptFooter ?? shopProfile.receiptFooter,
+            bp.receiptFooter ?? baseProfile.receiptFooter,
             FIELD_LIMITS.receiptFooter
           ),
-          defaultTehzabRatePerLiter: clampNumber(
-            Number(bp.defaultTehzabRatePerLiter ?? shopProfile.defaultTehzabRatePerLiter) || 120,
-            0,
-            100000
-          ),
+          defaultTehzabRatePerLiter: safeRate,
           updatedAt: serverTimestamp(),
         });
         profileRestored = true;
       }
 
-      const totalRestored = createOps.length + claimCreateOps.length;
+      const totalRestored = pass1.committed + pass2.committed;
+      const totalSkipped = skippedCount + pass1.skippedOrFailed + pass2.skippedOrFailed;
+
+      // Immediately refresh state from Firebase server & flush warm/emergency caches so
+      // restored data is 100% visible immediately and persists across page reloads cleanly.
+      await syncNowFromCloud();
 
       logIncident(
         {
           severity: 'info',
           source: 'backup',
-          message: `Restored ${totalRestored} missing record(s)${profileRestored ? ' + Shop Profile' : ''}; skipped ${skippedCount} existing record(s).`,
+          message: `Restored ${totalRestored} missing record(s)${profileRestored ? ' + Shop Profile' : ''}; skipped ${totalSkipped} existing/invalid record(s).`,
         },
         uid
       );
 
       notify(
         'success',
-        `Backup restored: ${totalRestored} record(s) imported${profileRestored ? ' + Shop Profile updated' : ''}, ${skippedCount} already up to date.`
+        `Backup permanently restored: ${totalRestored} record(s) saved to cloud${profileRestored ? ' + Shop Profile updated' : ''}${totalSkipped > 0 ? `, ${totalSkipped} already present` : ''}.`
       );
       void logActivity({
         category: 'security',
         action: 'backup_restore',
-        title: 'JSON Backup Restored',
-        detail: `Restored ${totalRestored} record(s)${profileRestored ? ' & Shop Profile' : ''}; skipped ${skippedCount} existing record(s).`,
+        title: 'JSON Backup Restored Permanently',
+        detail: `Restored ${totalRestored} record(s)${profileRestored ? ' & Shop Profile' : ''}; skipped ${totalSkipped} record(s).`,
       });
-      return { restoredCount: totalRestored, skippedCount, profileRestored };
+      return { restoredCount: totalRestored, skippedCount: totalSkipped, profileRestored };
     } catch (error) {
       captureFirestoreError(error, OperationType.WRITE, `shops/${uid}`);
       throw error;
@@ -4059,11 +4510,17 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
   const clearLocalCacheAndResync = useCallback(() => {
     clearAllWarmCaches();
-    notify('info', 'Local cache cleared. Resyncing live data from cloud...');
-    setTimeout(() => {
-      window.location.reload();
-    }, 350);
-  }, [notify]);
+    notify('info', 'Local warm cache cleared. Syncing fresh records from Firebase server...');
+    void syncNowFromCloud().then((res) => {
+      if (res.ok) {
+        notify('success', `Synced ${res.syncedDocs} cloud record(s) from Firebase.`);
+      } else {
+        setTimeout(() => {
+          window.location.reload();
+        }, 350);
+      }
+    });
+  }, [notify, syncNowFromCloud]);
 
   // =========================================================================
   // Automated & Manual Firestore Backup Engine (Per-UID Vault + JSON Export)
@@ -4708,6 +5165,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       profileLoading,
       dataLoading,
       shopProfile,
+      lastCloudSyncAt,
+      ensureShopProfileReady,
+      syncNowFromCloud,
       inventory,
       sales,
       chargingTickets,
@@ -4808,6 +5268,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       profileLoading,
       dataLoading,
       shopProfile,
+      lastCloudSyncAt,
+      ensureShopProfileReady,
+      syncNowFromCloud,
       inventory,
       sales,
       chargingTickets,

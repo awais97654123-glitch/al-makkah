@@ -261,6 +261,8 @@ export const ChargingPage = React.memo(function ChargingPage({
       setMobileNumber('');
       setBatteryName('');
       setNotes('');
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Could not save charging ticket.');
     } finally {
       setSubmitting(false);
     }

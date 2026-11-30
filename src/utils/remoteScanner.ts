@@ -61,6 +61,43 @@ export function detectMobileDeviceLabel(): string {
   return 'Mobile Camera';
 }
 
+const REMOTE_SESSION_TIMEOUT_MS = 12_000;
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(timeoutMessage)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+function formatRemoteSessionError(err: unknown): Error {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  if (code === 'permission-denied') {
+    return new Error(
+      'Permission denied creating pairing session. Ensure your shop profile is loaded and account email is verified, then tap Retry QR.'
+    );
+  }
+  if (code === 'unavailable' || code === 'deadline-exceeded') {
+    return new Error('Network unavailable while reaching Firebase. Check internet and tap Retry QR.');
+  }
+  if (err instanceof Error && err.message.trim()) {
+    return err;
+  }
+  return new Error('Could not generate mobile pairing QR. Check internet connection and tap Retry QR.');
+}
+
 export function buildPairUrl(params: RemotePairParams): string {
   const origin =
     typeof window !== 'undefined' && window.location?.origin
@@ -265,22 +302,35 @@ export async function createRemoteScannerSession(
   ownerId: string,
   shopName: string
 ): Promise<RemoteScannerSessionInfo> {
+  const trimmedOwnerId = (ownerId || '').trim();
+  if (!trimmedOwnerId) {
+    throw new Error('Account session is not ready yet. Please wait a moment and tap Retry QR.');
+  }
+
   const sessionId = `rs_${generateRandomToken(20)}`;
   const pairSecret = generateRandomToken(32);
   const cleanShopName = (shopName || 'Al Makka Battery').trim().slice(0, 100) || 'Al Makka Battery';
 
-  await setDoc(doc(db, 'remoteScanners', sessionId), {
-    ownerId,
-    shopName: cleanShopName,
-    pairSecret,
-    status: 'active',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  try {
+    await withTimeout(
+      setDoc(doc(db, 'remoteScanners', sessionId), {
+        ownerId: trimmedOwnerId,
+        shopName: cleanShopName,
+        pairSecret,
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+      REMOTE_SESSION_TIMEOUT_MS,
+      'Pairing request timed out (12s). Check internet connection and tap Retry QR.'
+    );
+  } catch (err) {
+    throw formatRemoteSessionError(err);
+  }
 
   const params: RemotePairParams = {
     sessionId,
-    ownerId,
+    ownerId: trimmedOwnerId,
     pairSecret,
     shopName: cleanShopName,
   };

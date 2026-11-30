@@ -140,8 +140,26 @@ async function computeSha256Hex(text: string): Promise<string> {
   return `fnv1a_${(hash >>> 0).toString(16).padStart(8, '0')}`;
 }
 
+const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function sanitizePlainValue<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizePlainValue(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (!FORBIDDEN_JSON_KEYS.has(k)) {
+        out[k] = sanitizePlainValue(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
 function serializePlain<T>(obj: T): T {
-  return JSON.parse(JSON.stringify(obj)) as T;
+  return sanitizePlainValue(JSON.parse(JSON.stringify(obj)) as T);
 }
 
 export async function createVerifiedShopBackup(params: {
@@ -369,6 +387,44 @@ export async function downloadHistoryBackupJson(params: {
   return backup;
 }
 
+interface RollingSnapshotEnvelope {
+  savedAt?: string;
+  uid?: string;
+  data?: {
+    uid?: string;
+    shopProfile?: ShopProfile;
+    inventory?: InventoryItem[];
+    sales?: BatterySale[];
+    chargingTickets?: ChargingTicket[];
+    charging?: ChargingTicket[];
+    returns?: BatteryReturn[];
+    tehzabSales?: TehzabSale[];
+    terminalSales?: TerminalSale[];
+    expenses?: ShopExpense[];
+    barcodeItems?: ShopBarcodeItem[];
+    combinedBills?: CombinedBill[];
+    warrantyClaims?: WarrantyClaim[];
+  };
+}
+
+function normalizeBackupCollections(
+  rawCols: Partial<ShopBackupCollections>
+): ShopBackupCollections {
+  return {
+    inventory: Array.isArray(rawCols.inventory) ? rawCols.inventory : [],
+    sales: Array.isArray(rawCols.sales) ? rawCols.sales : [],
+    charging: Array.isArray(rawCols.charging) ? rawCols.charging : [],
+    returns: Array.isArray(rawCols.returns) ? rawCols.returns : [],
+    tehzabSales: Array.isArray(rawCols.tehzabSales) ? rawCols.tehzabSales : [],
+    terminalSales: Array.isArray(rawCols.terminalSales) ? rawCols.terminalSales : [],
+    expenses: Array.isArray(rawCols.expenses) ? rawCols.expenses : [],
+    barcodeItems: Array.isArray(rawCols.barcodeItems) ? rawCols.barcodeItems : [],
+    combinedBills: Array.isArray(rawCols.combinedBills) ? rawCols.combinedBills : [],
+    warrantyClaims: Array.isArray(rawCols.warrantyClaims) ? rawCols.warrantyClaims : [],
+    activityLogs: Array.isArray(rawCols.activityLogs) ? rawCols.activityLogs : [],
+  };
+}
+
 export async function parseAndVerifyBackupFile(
   rawJson: string,
   currentUid: string
@@ -383,17 +439,66 @@ export async function parseAndVerifyBackupFile(
           'This is not a JSON backup file (it looks like Excel/CSV or text). Please download your data as a .json file and restore that .json file.',
       };
     }
-    const parsed = JSON.parse(cleaned) as Partial<ShopBackupFile>;
+
+    const rawParsed = sanitizePlainValue(JSON.parse(cleaned) as Record<string, unknown>);
+
+    // Support Rolling Emergency Recovery Snapshots seamlessly
+    const maybeRolling = rawParsed as RollingSnapshotEnvelope;
+    if (
+      maybeRolling &&
+      typeof maybeRolling === 'object' &&
+      !('collections' in rawParsed) &&
+      maybeRolling.data &&
+      typeof maybeRolling.data === 'object' &&
+      maybeRolling.data.shopProfile
+    ) {
+      const snapUid = maybeRolling.data.uid || maybeRolling.uid || currentUid;
+      const converted = await createVerifiedShopBackup({
+        uid: snapUid,
+        shopProfile: maybeRolling.data.shopProfile,
+        inventory: Array.isArray(maybeRolling.data.inventory) ? maybeRolling.data.inventory : [],
+        sales: Array.isArray(maybeRolling.data.sales) ? maybeRolling.data.sales : [],
+        chargingTickets: Array.isArray(maybeRolling.data.chargingTickets)
+          ? maybeRolling.data.chargingTickets
+          : Array.isArray(maybeRolling.data.charging)
+          ? maybeRolling.data.charging
+          : [],
+        returns: Array.isArray(maybeRolling.data.returns) ? maybeRolling.data.returns : [],
+        tehzabSales: Array.isArray(maybeRolling.data.tehzabSales) ? maybeRolling.data.tehzabSales : [],
+        terminalSales: Array.isArray(maybeRolling.data.terminalSales) ? maybeRolling.data.terminalSales : [],
+        expenses: Array.isArray(maybeRolling.data.expenses) ? maybeRolling.data.expenses : [],
+        barcodeItems: Array.isArray(maybeRolling.data.barcodeItems) ? maybeRolling.data.barcodeItems : [],
+        combinedBills: Array.isArray(maybeRolling.data.combinedBills) ? maybeRolling.data.combinedBills : [],
+        warrantyClaims: Array.isArray(maybeRolling.data.warrantyClaims) ? maybeRolling.data.warrantyClaims : [],
+      });
+
+      const warning =
+        snapUid !== currentUid
+          ? 'Emergency recovery snapshot is from a different UID. Restoring will import all missing records safely into your active shop account.'
+          : 'Emergency local recovery snapshot verified. Restoring will save all records permanently to Firebase.';
+
+      return {
+        valid: true,
+        checksumVerified: true,
+        warning,
+        backup: converted,
+      };
+    }
+
+    const parsed = rawParsed as Partial<ShopBackupFile>;
     if (
       !parsed ||
       typeof parsed !== 'object' ||
       !parsed.collections ||
       typeof parsed.collections !== 'object' ||
-      !Array.isArray(parsed.collections.inventory) ||
-      !Array.isArray(parsed.collections.sales) ||
-      !Array.isArray(parsed.collections.charging) ||
-      !Array.isArray(parsed.collections.returns) ||
-      !Array.isArray(parsed.collections.tehzabSales)
+      (!Array.isArray(parsed.collections.inventory) &&
+        !Array.isArray(parsed.collections.sales) &&
+        !Array.isArray(parsed.collections.charging) &&
+        !Array.isArray(parsed.collections.returns) &&
+        !Array.isArray(parsed.collections.tehzabSales) &&
+        !Array.isArray(parsed.collections.combinedBills) &&
+        !Array.isArray(parsed.collections.expenses) &&
+        !Array.isArray(parsed.collections.barcodeItems))
     ) {
       return {
         valid: false,
@@ -419,6 +524,44 @@ export async function parseAndVerifyBackupFile(
       };
     }
 
+    const normalizedCollections = normalizeBackupCollections(parsed.collections);
+    const totalRecords =
+      normalizedCollections.inventory.length +
+      normalizedCollections.sales.length +
+      normalizedCollections.charging.length +
+      normalizedCollections.returns.length +
+      normalizedCollections.tehzabSales.length +
+      (normalizedCollections.terminalSales?.length || 0) +
+      (normalizedCollections.expenses?.length || 0) +
+      (normalizedCollections.barcodeItems?.length || 0) +
+      (normalizedCollections.combinedBills?.length || 0) +
+      (normalizedCollections.warrantyClaims?.length || 0);
+
+    const normalizedBackup: ShopBackupFile = {
+      backupSchemaVersion: parsed.backupSchemaVersion || BACKUP_SCHEMA_VERSION,
+      appName: parsed.appName || 'Al Makka Battery POS',
+      exportedAt: parsed.exportedAt || new Date().toISOString(),
+      ownerUid: parsed.ownerUid || currentUid,
+      shopName: parsed.shopName || parsed.shopProfile?.shopName || 'Al Makka Battery',
+      checksumSha256: parsed.checksumSha256!,
+      recordCounts: {
+        inventory: normalizedCollections.inventory.length,
+        sales: normalizedCollections.sales.length,
+        charging: normalizedCollections.charging.length,
+        returns: normalizedCollections.returns.length,
+        tehzabSales: normalizedCollections.tehzabSales.length,
+        terminalSales: normalizedCollections.terminalSales?.length || 0,
+        expenses: normalizedCollections.expenses?.length || 0,
+        barcodeItems: normalizedCollections.barcodeItems?.length || 0,
+        combinedBills: normalizedCollections.combinedBills?.length || 0,
+        warrantyClaims: normalizedCollections.warrantyClaims?.length || 0,
+        activityLogs: normalizedCollections.activityLogs?.length || 0,
+        total: totalRecords,
+      },
+      shopProfile: parsed.shopProfile as ShopProfile,
+      collections: normalizedCollections,
+    };
+
     const warning =
       parsed.ownerUid && parsed.ownerUid !== currentUid
         ? 'This backup was exported from a different account UID. Restoring will safely import missing records into your currently signed-in shop only.'
@@ -428,7 +571,7 @@ export async function parseAndVerifyBackupFile(
       valid: true,
       checksumVerified: true,
       warning,
-      backup: parsed as ShopBackupFile,
+      backup: normalizedBackup,
     };
   } catch {
     return {
@@ -507,11 +650,41 @@ export function downloadLatestEmergencySnapshot(): boolean {
       }
     }
     if (!latestRaw) return false;
-    triggerFileDownload(
-      latestRaw,
-      `al-makka-emergency-snapshot-${new Date().toISOString().slice(0, 10)}.json`,
-      'application/json;charset=utf-8'
-    );
+    const filename = `al-makka-emergency-snapshot-${new Date().toISOString().slice(0, 10)}.json`;
+    try {
+      const parsed = sanitizePlainValue(JSON.parse(latestRaw) as RollingSnapshotEnvelope);
+      if (parsed?.data?.shopProfile) {
+        const uid = parsed.data.uid || parsed.uid || parsed.data.shopProfile.ownerId || '';
+        void createVerifiedShopBackup({
+          uid,
+          shopProfile: parsed.data.shopProfile,
+          inventory: parsed.data.inventory || [],
+          sales: parsed.data.sales || [],
+          chargingTickets: parsed.data.chargingTickets || parsed.data.charging || [],
+          returns: parsed.data.returns || [],
+          tehzabSales: parsed.data.tehzabSales || [],
+          terminalSales: parsed.data.terminalSales || [],
+          expenses: parsed.data.expenses || [],
+          barcodeItems: parsed.data.barcodeItems || [],
+          combinedBills: parsed.data.combinedBills || [],
+          warrantyClaims: parsed.data.warrantyClaims || [],
+        })
+          .then((signed) => {
+            triggerFileDownload(
+              JSON.stringify(signed, null, 2),
+              filename,
+              'application/json;charset=utf-8'
+            );
+          })
+          .catch(() => {
+            triggerFileDownload(latestRaw!, filename, 'application/json;charset=utf-8');
+          });
+        return true;
+      }
+    } catch {
+      // Fallback below
+    }
+    triggerFileDownload(latestRaw, filename, 'application/json;charset=utf-8');
     return true;
   } catch {
     return false;

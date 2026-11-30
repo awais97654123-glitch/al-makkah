@@ -196,6 +196,8 @@ export const SellingPage = React.memo(function SellingPage() {
         });
         resetForm();
       }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Could not save battery sale.');
     } finally {
       setSubmitting(false);
     }

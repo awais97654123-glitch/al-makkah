@@ -97,7 +97,9 @@ export function UniversalBillScannerModal({
 }: UniversalBillScannerModalProps) {
   const {
     user,
+    authLoading,
     shopProfile,
+    ensureShopProfileReady,
     inventory,
     sales,
     chargingTickets,
@@ -132,10 +134,12 @@ export function UniversalBillScannerModal({
   const [showMobilePair, setShowMobilePair] = useState(false);
   const [remoteSession, setRemoteSession] = useState<RemoteScannerSessionInfo | null>(null);
   const [remoteCreating, setRemoteCreating] = useState(false);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
   const [remoteConnected, setRemoteConnected] = useState(false);
   const [remoteDeviceLabel, setRemoteDeviceLabel] = useState('');
   const [listenerNonce, setListenerNonce] = useState(0);
   const [copiedPairUrl, setCopiedPairUrl] = useState(false);
+  const remoteCreatingRef = useRef(false);
   const [scannedRef, setScannedRef] = useState<{
     kind: ReceiptData['kind'];
     id: string;
@@ -359,8 +363,7 @@ export function UniversalBillScannerModal({
     if (!saved) return;
 
     setRemoteSession((curr) => curr ?? saved);
-    setRemoteConnected(true);
-    setRemoteDeviceLabel((curr) => curr || 'Mobile Scanner');
+    setRemoteError(null);
 
     void checkRemoteScannerSessionStatus(saved.sessionId).then((status) => {
       if (cancelled) return;
@@ -379,39 +382,65 @@ export function UniversalBillScannerModal({
 
   const startMobilePairingSession = useCallback(
     async (forceNew = false) => {
-      if (!user || !user.emailVerified) {
-        notify('error', 'Please sign in with a verified account to pair a mobile camera.');
-        return;
-      }
+      if (remoteCreatingRef.current) return;
       if (remoteSession && !forceNew) return;
-      if (remoteCreating) return;
 
+      remoteCreatingRef.current = true;
       setRemoteCreating(true);
+      setRemoteError(null);
+
       try {
-        if (remoteSession && forceNew) {
-          void closeRemoteScannerSession(remoteSession.sessionId, user.uid);
+        const verifiedUid = await ensureShopProfileReady();
+
+        if (forceNew) {
+          if (remoteSession) {
+            void closeRemoteScannerSession(remoteSession.sessionId, verifiedUid);
+          }
+          clearActivePcScannerSession(verifiedUid);
+          setRemoteSession(null);
+        } else {
+          const saved = loadActivePcScannerSession(verifiedUid);
+          if (saved) {
+            const status = await checkRemoteScannerSessionStatus(saved.sessionId);
+            if (status !== 'closed') {
+              setRemoteSession(saved);
+              return;
+            }
+            clearActivePcScannerSession(verifiedUid);
+          }
         }
+
         setRemoteConnected(false);
         setRemoteDeviceLabel('');
         const created = await createRemoteScannerSession(
-          user.uid,
+          verifiedUid,
           shopProfile?.shopName || 'Al Makka Battery'
         );
         setRemoteSession(created);
-      } catch {
-        notify('error', 'Could not start mobile pairing session. Check internet connection.');
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : 'Could not generate mobile pairing QR. Check internet connection and tap Retry.';
+        setRemoteError(msg);
+        notify('error', msg);
       } finally {
+        remoteCreatingRef.current = false;
         setRemoteCreating(false);
       }
     },
-    [user, shopProfile?.shopName, remoteSession, remoteCreating, notify]
+    [ensureShopProfileReady, shopProfile?.shopName, remoteSession, notify]
   );
+
+  const startMobilePairingSessionRef = useRef(startMobilePairingSession);
+  startMobilePairingSessionRef.current = startMobilePairingSession;
 
   const handleDisconnectMobile = useCallback(async () => {
     if (!remoteSession) return;
     const idToClose = remoteSession.sessionId;
     const ownerId = user?.uid || remoteSession.ownerId;
     setRemoteSession(null);
+    setRemoteError(null);
     setRemoteConnected(false);
     setRemoteDeviceLabel('');
     await closeRemoteScannerSession(idToClose, ownerId);
@@ -479,17 +508,36 @@ export function UniversalBillScannerModal({
   }, [remoteSession, listenerNonce, notify]);
 
   // Open directly to the Connect Mobile Camera pairing screen when triggered from Header or ChargingPage
+  const lastHandledPairSignalRef = useRef(0);
   useEffect(() => {
-    if (openMobilePairSignal > 0) {
+    if (openMobilePairSignal > 0 && openMobilePairSignal !== lastHandledPairSignalRef.current) {
+      lastHandledPairSignalRef.current = openMobilePairSignal;
       setScannedRef(null);
       setNotFoundCode(null);
       setEditing(false);
       setConfirmDelete(false);
       setCameraOpen(false);
+      setRemoteError(null);
       setShowMobilePair(true);
-      void startMobilePairingSession(false);
+      void startMobilePairingSessionRef.current(false);
     }
-  }, [openMobilePairSignal, startMobilePairingSession]);
+  }, [openMobilePairSignal]);
+
+  // Automatically generate pairing QR once auth completes if Pair Phone panel opened during warm hydration
+  useEffect(() => {
+    if (
+      open &&
+      showMobilePair &&
+      !remoteSession &&
+      !remoteCreating &&
+      !remoteError &&
+      !authLoading &&
+      user?.uid &&
+      user.emailVerified
+    ) {
+      void startMobilePairingSessionRef.current(false);
+    }
+  }, [open, showMobilePair, remoteSession, remoteCreating, remoteError, authLoading, user]);
 
   // Handle external USB bill scan routed from AppShell when scanner modal was not mounted yet
   const lastExternalScanSeqRef = useRef(0);
@@ -998,6 +1046,16 @@ export function UniversalBillScannerModal({
                           <span className="w-2 h-2 rounded-full bg-emerald-600 animate-pulse" />
                           {remoteDeviceLabel || 'Phone'} Connected
                         </span>
+                      ) : remoteError ? (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-bold text-red-800 bg-red-100 border border-red-200 rounded-lg">
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          QR Generation Failed
+                        </span>
+                      ) : remoteCreating ? (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-bold text-blue-800 bg-blue-100 border border-blue-200 rounded-lg">
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                          Generating QR...
+                        </span>
                       ) : (
                         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-bold text-blue-800 bg-blue-100 border border-blue-200 rounded-lg">
                           <Wifi className="w-3.5 h-3.5" />
@@ -1009,16 +1067,32 @@ export function UniversalBillScannerModal({
                     <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
                       {/* Pairing QR Box */}
                       <div className="sm:col-span-5 flex flex-col items-center justify-center bg-white border border-slate-200 rounded-xl p-3.5">
-                        {remoteCreating || !remoteSession ? (
-                          <div className="w-40 h-40 flex items-center justify-center text-xs font-semibold text-slate-500">
-                            Generating Pairing QR...
+                        {remoteCreating ? (
+                          <div className="w-40 h-40 flex flex-col items-center justify-center gap-2 text-xs font-semibold text-slate-500 text-center px-2">
+                            <RefreshCw className="w-6 h-6 text-blue-600 animate-spin" />
+                            <span>Generating Pairing QR...</span>
+                          </div>
+                        ) : remoteError || !remoteSession ? (
+                          <div className="w-40 min-h-40 flex flex-col items-center justify-center gap-2.5 text-center px-2 py-3">
+                            <AlertTriangle className="w-6 h-6 text-red-600 shrink-0" />
+                            <p className="text-[11px] font-semibold text-red-700 leading-snug">
+                              {remoteError || 'Pairing QR could not be initialized.'}
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => void startMobilePairingSession(true)}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              Retry QR
+                            </button>
                           </div>
                         ) : (
                           <>
                             <QRCodeSVG
                               value={remoteSession.pairUrl}
                               size={168}
-                              level="L"
+                              level="M"
                               includeMargin={true}
                               bgColor="#FFFFFF"
                               fgColor="#000000"
@@ -1055,12 +1129,21 @@ export function UniversalBillScannerModal({
                           </span>
                         </div>
 
+                        {typeof window !== 'undefined' &&
+                          (window.location.hostname === 'localhost' ||
+                            window.location.hostname === '127.0.0.1') && (
+                            <div className="p-2 bg-amber-50 border border-amber-200 rounded-lg text-[11px] text-amber-800">
+                              <strong>Local PC Note:</strong> Phones cannot reach{' '}
+                              <code className="font-mono">localhost</code>. Use your live Vercel URL or LAN IP when scanning from a mobile phone.
+                            </div>
+                          )}
+
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
                             disabled={!remoteSession}
                             onClick={() => void handleCopyPairUrl()}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg cursor-pointer"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             {copiedPairUrl ? (
                               <Check className="w-3.5 h-3.5 text-emerald-600" />
@@ -1074,10 +1157,10 @@ export function UniversalBillScannerModal({
                             type="button"
                             disabled={remoteCreating}
                             onClick={() => void startMobilePairingSession(true)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                           >
-                            <RefreshCw className="w-3.5 h-3.5" />
-                            New QR
+                            <RefreshCw className={`w-3.5 h-3.5 ${remoteCreating ? 'animate-spin' : ''}`} />
+                            {remoteSession ? 'New QR' : 'Generate QR'}
                           </button>
 
                           {remoteSession && (

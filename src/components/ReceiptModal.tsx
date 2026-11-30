@@ -98,7 +98,7 @@ const ReceiptPaperBody = React.memo(function ReceiptPaperBody({
   const qrValue = receiptNo.trim().toUpperCase();
   // Version 1 (21x21) Alphanumeric holds 20 chars at Level M (high thermal tolerance) & 25 at Level L
   const qrLevel: 'L' | 'M' = qrValue.length <= 20 ? 'M' : 'L';
-  const qrSize = isLarge ? 108 : is58 ? 78 : 92;
+  const qrSize = isLarge ? 96 : is58 ? 76 : 88;
 
   const dateStr =
     receipt.kind === 'combined'
@@ -804,27 +804,52 @@ export function ReceiptModal() {
       document.head.appendChild(styleEl);
     }
 
+    const portalEl = printPortalRef.current;
+    if (portalEl) {
+      portalEl.style.zoom = '1';
+    }
+
     if (size === 'large') {
-      styleEl.textContent = `@media print { @page { size: A4 portrait; margin: 10mm; } }`;
+      const measuredPx = portalEl
+        ? Math.max(portalEl.scrollHeight, portalEl.getBoundingClientRect().height)
+        : 0;
+      const measuredMm = measuredPx * PX_TO_MM;
+      // Fit safely inside a single A4 (297mm) or US Letter (279mm) page with 6mm top/bottom margin
+      const MAX_SINGLE_PAGE_MM = 254;
+      if (portalEl && measuredMm > MAX_SINGLE_PAGE_MM) {
+        const fitZoom = Math.max(0.66, Math.floor((MAX_SINGLE_PAGE_MM / measuredMm) * 100) / 100);
+        portalEl.style.zoom = String(fitZoom);
+      }
+      styleEl.textContent = `@media print { @page { size: A4 portrait; margin: 6mm; } }`;
       return;
     }
 
     const rollWidthMm = size === '58mm' ? 58 : 80;
-    const portalEl = printPortalRef.current;
     const measuredPx = portalEl
       ? Math.max(portalEl.scrollHeight, portalEl.getBoundingClientRect().height)
       : 0;
-    // Exact CSS px -> mm + 6mm bottom cutter margin so short compact bills waste zero paper
+    // Exact CSS px -> mm + 14mm safety cutter cushion so receipt never spills onto a 2nd page
     const exactHeightMm =
-      measuredPx > 0 ? Math.max(66, Math.ceil(measuredPx * PX_TO_MM) + 6) : 120;
+      measuredPx > 0 ? Math.max(76, Math.ceil(measuredPx * PX_TO_MM) + 14) : 135;
 
     styleEl.textContent = `@media print { @page { size: ${rollWidthMm}mm ${exactHeightMm}mm; margin: 0mm; } }`;
   }, []);
 
-  // Keep dynamic @page dimensions synced immediately before paint whenever content or size changes
+  // Keep dynamic @page dimensions synced immediately before paint & once fonts settle
   useLayoutEffect(() => {
     if (!liveReceipt || !shopProfile) return;
     syncDynamicPrintPageStyle(paperSize);
+    let cancelled = false;
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!cancelled) {
+          syncDynamicPrintPageStyle(paperSize);
+        }
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
   }, [liveReceipt, shopProfile, paperSize, syncDynamicPrintPageStyle]);
 
   // Clean up dynamic @page style when ReceiptModal closes so other views print normally

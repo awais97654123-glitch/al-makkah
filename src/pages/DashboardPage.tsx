@@ -1,4 +1,4 @@
-import React, { Suspense, useCallback, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Printer,
   ArrowUpRight,
@@ -19,6 +19,7 @@ import { formatCurrency, formatDateDisplay, getTodayDateString } from '../utils/
 import { resolveSaleFinancials } from '../utils/profit';
 import { lazyWithRetry } from '../utils/lazyRetry';
 import { DashboardUniversalSearch } from '../components/DashboardUniversalSearch';
+import { DashboardStatementPrintPortal } from '../components/DashboardStatementPrintPortal';
 import type { OverallProfitChartDatum } from '../components/OverallProfitLineChart';
 
 const OverallProfitLineChart = lazyWithRetry(() =>
@@ -90,6 +91,7 @@ export const DashboardPage = React.memo(function DashboardPage({
   const [endDate, setEndDate] = useState<string>(todayStr);
   const [activeStream, setActiveStream] = useState<ProfitStreamFocus>('all');
   const [chartMode, setChartMode] = useState<'trend' | 'comparison'>('trend');
+  const [printingStatement, setPrintingStatement] = useState(false);
 
   const currency = shopProfile?.currency || 'Rs.';
 
@@ -709,6 +711,28 @@ export const DashboardPage = React.memo(function DashboardPage({
     return `${formatDateDisplay(rangeStart)} – ${formatDateDisplay(rangeEnd)}`;
   }, [rangeStart, rangeEnd, todayStr]);
 
+  const trendWindowLabel = useMemo(() => {
+    if (rangeStart === rangeEnd) {
+      return `Last 7 Days Ending ${formatDateDisplay(rangeEnd)}`;
+    }
+    return `${formatDateDisplay(rangeStart)} – ${formatDateDisplay(rangeEnd)}`;
+  }, [rangeStart, rangeEnd]);
+
+  useEffect(() => {
+    if (!printingStatement) return;
+    const handleAfterPrint = () => {
+      setPrintingStatement(false);
+    };
+    window.addEventListener('afterprint', handleAfterPrint);
+    const safetyTimer = window.setTimeout(() => {
+      setPrintingStatement(false);
+    }, 60000);
+    return () => {
+      window.removeEventListener('afterprint', handleAfterPrint);
+      window.clearTimeout(safetyTimer);
+    };
+  }, [printingStatement]);
+
   const handlePrintReport = useCallback(() => {
     void logActivity({
       category: 'print',
@@ -716,7 +740,12 @@ export const DashboardPage = React.memo(function DashboardPage({
       title: 'Financial Statement Printed',
       detail: `Profit Statement (${activeRangeLabel}) printed from Dashboard.`,
     });
-    window.print();
+    setPrintingStatement(true);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        window.print();
+      });
+    });
   }, [logActivity, activeRangeLabel]);
 
   return (
@@ -1304,6 +1333,18 @@ export const DashboardPage = React.memo(function DashboardPage({
           </button>
         </div>
       </section>
+
+      {printingStatement && (
+        <DashboardStatementPrintPortal
+          shopProfile={shopProfile}
+          currency={currency}
+          periodLabel={activeRangeLabel}
+          trendWindowLabel={trendWindowLabel}
+          stats={stats}
+          benchmarks={benchmarks}
+          timelineSeries={timelineSeries}
+        />
+      )}
     </div>
   );
 });

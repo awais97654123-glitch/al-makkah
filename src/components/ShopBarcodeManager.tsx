@@ -305,7 +305,7 @@ export const ShopBarcodeManager = React.memo(function ShopBarcodeManager() {
     const raf = requestAnimationFrame(() => {
       window.addEventListener('afterprint', cleanup, { once: true });
       window.print();
-      window.setTimeout(cleanup, 1200);
+      window.setTimeout(cleanup, 60000);
     });
     return () => {
       cancelAnimationFrame(raf);
