@@ -1,0 +1,1200 @@
+{
+  "entities": {
+    "ShopProfile": {
+      "title": "ShopProfile",
+      "description": "Private shop profile, owner identity, and POS settings for a battery shop account.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the shop owner."
+        },
+        "shopName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Display name of the battery shop (e.g. Al Makka Battery)."
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Shop owner username or display handle."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 120,
+          "description": "Owner email address."
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 30,
+          "description": "Shop contact phone number printed on receipts."
+        },
+        "mobileNumber": {
+          "type": "string",
+          "maxLength": 30,
+          "description": "Optional shop mobile number printed on receipts."
+        },
+        "shopEmail": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional editable shop email printed on receipts."
+        },
+        "proprietorName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Optional proprietor name printed on receipts."
+        },
+        "servedBy": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Optional served-by signature line printed on receipts."
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 250,
+          "description": "Shop physical address printed on receipts."
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 10,
+          "description": "Currency symbol used across POS and receipts (e.g. Rs.)."
+        },
+        "receiptFooter": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Terms, conditions, or warranty message printed at the bottom of receipts."
+        },
+        "defaultTehzabRatePerLiter": {
+          "type": "number",
+          "description": "Default price per liter of battery acid (tehzab)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when shop profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when shop profile was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "shopName",
+        "username",
+        "email",
+        "phone",
+        "address",
+        "currency",
+        "receiptFooter",
+        "defaultTehzabRatePerLiter",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "InventoryItem": {
+      "title": "InventoryItem",
+      "description": "Battery stock record with purchase cost, selling price, capacity, voltage, and quantity.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "batteryName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "brand": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "capacityAh": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "voltage": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "purchasePrice": {
+          "type": "number"
+        },
+        "sellingPrice": {
+          "type": "number"
+        },
+        "quantity": {
+          "type": "number"
+        },
+        "minStockAlert": {
+          "type": "number"
+        },
+        "warrantyDefault": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "batteryName",
+        "brand",
+        "capacityAh",
+        "voltage",
+        "purchasePrice",
+        "sellingPrice",
+        "quantity",
+        "minStockAlert",
+        "warrantyDefault",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BatterySale": {
+      "title": "BatterySale",
+      "description": "Completed battery POS sale bill and customer warranty receipt.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "receiptNo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "saleDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 20,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "mobileNumber": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "inventoryItemId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "batteryName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "capacityAh": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "voltage": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "quantity": {
+          "type": "number"
+        },
+        "warranty": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "unitPrice": {
+          "type": "number"
+        },
+        "unitCost": {
+          "type": "number"
+        },
+        "discount": {
+          "type": "number"
+        },
+        "totalAmount": {
+          "type": "number"
+        },
+        "profit": {
+          "type": "number"
+        },
+        "paidCash": {
+          "type": "number",
+          "description": "Optional manual cash payment amount."
+        },
+        "paidBank": {
+          "type": "number",
+          "description": "Optional manual bank transfer payment amount."
+        },
+        "paidScrap": {
+          "type": "number",
+          "description": "Optional manual old/scrap battery exchange allowance amount."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "warrantyCardNo": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Battery serial number or physical warranty card number."
+        },
+        "warrantyStatus": {
+          "type": "string",
+          "enum": ["active", "claimed", "voided", "none"],
+          "description": "Current warranty lifecycle status. Claimed or voided locks the bill against duplicate claims."
+        },
+        "warrantyClaimedDate": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Date YYYY-MM-DD when warranty was claimed or removed."
+        },
+        "warrantyClaimReason": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Diagnostic fault or reason why warranty was claimed or voided."
+        },
+        "warrantyReplacementSerial": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Serial number of replacement battery issued during warranty claim."
+        },
+        "warrantyClaimId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Reference ID of the immutable warrantyClaims record."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "receiptNo",
+        "saleDate",
+        "customerName",
+        "mobileNumber",
+        "inventoryItemId",
+        "batteryName",
+        "capacityAh",
+        "voltage",
+        "quantity",
+        "warranty",
+        "unitPrice",
+        "unitCost",
+        "discount",
+        "totalAmount",
+        "profit",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChargingTicket": {
+      "title": "ChargingTicket",
+      "description": "Battery charging job receipt with searchable receipt number and pickup status.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "receiptNo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dropDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 20,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "mobileNumber": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "batteryName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "voltage": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "amount": {
+          "type": "number"
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["paid", "pending"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["charging", "ready", "delivered"]
+        },
+        "deliveredDate": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "paidCash": {
+          "type": "number",
+          "description": "Optional manual cash payment amount."
+        },
+        "paidBank": {
+          "type": "number",
+          "description": "Optional manual bank transfer payment amount."
+        },
+        "paidScrap": {
+          "type": "number",
+          "description": "Optional manual scrap payment amount."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "receiptNo",
+        "dropDate",
+        "customerName",
+        "mobileNumber",
+        "batteryName",
+        "voltage",
+        "amount",
+        "paymentStatus",
+        "status",
+        "deliveredDate",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BatteryReturn": {
+      "title": "BatteryReturn",
+      "description": "Battery return, warranty replacement, exchange, or refund record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "receiptNo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "originalReceiptNo": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "returnDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 20,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "mobileNumber": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "batteryName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "capacityAh": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "quantity": {
+          "type": "number"
+        },
+        "returnType": {
+          "type": "string",
+          "enum": ["warranty_claim", "cash_refund", "exchange", "defective_return"]
+        },
+        "refundAmount": {
+          "type": "number"
+        },
+        "restocked": {
+          "type": "boolean"
+        },
+        "inventoryItemId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "receiptNo",
+        "originalReceiptNo",
+        "returnDate",
+        "customerName",
+        "mobileNumber",
+        "batteryName",
+        "capacityAh",
+        "quantity",
+        "returnType",
+        "refundAmount",
+        "restocked",
+        "inventoryItemId",
+        "reason",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TehzabSale": {
+      "title": "TehzabSale",
+      "description": "Battery acid (tehzab) and distilled water liter-based sale bill.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "receiptNo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "saleDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 20,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "mobileNumber": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "productType": {
+          "type": "string",
+          "enum": ["tehzab", "distilled_water", "electrolyte"]
+        },
+        "litersLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "litersNumeric": {
+          "type": "number"
+        },
+        "quantity": {
+          "type": "number"
+        },
+        "unitPrice": {
+          "type": "number"
+        },
+        "totalAmount": {
+          "type": "number"
+        },
+        "paidCash": {
+          "type": "number",
+          "description": "Optional manual cash payment amount."
+        },
+        "paidBank": {
+          "type": "number",
+          "description": "Optional manual bank transfer payment amount."
+        },
+        "paidScrap": {
+          "type": "number",
+          "description": "Optional manual scrap payment amount."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "receiptNo",
+        "saleDate",
+        "customerName",
+        "mobileNumber",
+        "productType",
+        "litersLabel",
+        "litersNumeric",
+        "quantity",
+        "unitPrice",
+        "totalAmount",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WarrantyClaim": {
+      "title": "WarrantyClaim",
+      "description": "Immutable one-time battery warranty claim or removal audit record tied to an original BatterySale.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "receiptNo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "saleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "originalReceiptNo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "claimDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 20,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "originalSaleDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 20,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "mobileNumber": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "batteryName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "capacityAh": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "warrantyPeriod": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "warrantyCardNo": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "oldBatterySerial": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "replacementSerial": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "claimAction": {
+          "type": "string",
+          "enum": ["replaced_removed", "voided_removed", "company_claim"]
+        },
+        "diagnosticFault": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "receiptNo",
+        "saleId",
+        "originalReceiptNo",
+        "claimDate",
+        "originalSaleDate",
+        "customerName",
+        "mobileNumber",
+        "batteryName",
+        "capacityAh",
+        "warrantyPeriod",
+        "warrantyCardNo",
+        "oldBatterySerial",
+        "replacementSerial",
+        "claimAction",
+        "diagnosticFault",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RemoteScannerSession": {
+      "title": "RemoteScannerSession",
+      "description": "Short-lived wireless pairing session connecting a shopkeeper's mobile phone camera to their PC POS screen.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shopName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "pairSecret": {
+          "type": "string",
+          "minLength": 24,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "closed"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "shopName",
+        "pairSecret",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RemoteScanEvent": {
+      "title": "RemoteScanEvent",
+      "description": "Single QR scan or heartbeat event pushed from a paired mobile phone camera to the PC POS session.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "pairSecret": {
+          "type": "string",
+          "minLength": 24,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "eventType": {
+          "type": "string",
+          "enum": ["connect", "scan"]
+        },
+        "scanCode": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "deviceLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "pairSecret",
+        "eventType",
+        "scanCode",
+        "deviceLabel",
+        "createdAt"
+      ]
+    },
+    "ShopActivityLog": {
+      "title": "ShopActivityLog",
+      "description": "Immutable, non-deletable shopkeeper security and activity notification log covering bill prints, searches, edits, sales, charging, tehzab, returns, inventory, and settings.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["sale", "charging", "tehzab", "terminal", "expense", "return", "inventory", "warranty", "barcode", "print", "search", "security"]
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-z_]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "refNo": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "actorName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "actorEmail": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "category",
+        "action",
+        "title",
+        "detail",
+        "refNo",
+        "actorName",
+        "actorEmail",
+        "createdAt"
+      ]
+    },
+    "TerminalSale": {
+      "title": "TerminalSale",
+      "description": "Fast battery terminal sale entry (name and price only, saved directly to shop ledger without receipt printing).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "saleDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 20,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "terminalName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "price": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "saleDate",
+        "terminalName",
+        "price",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ShopBarcodeItem": {
+      "title": "ShopBarcodeItem",
+      "description": "Shop-generated reusable barcode/QR catalog item for instant scanning of Battery Sales, Charging, Tehzab, or Terminals.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["selling", "charging", "tehzab", "terminal"]
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "price": {
+          "type": "number"
+        },
+        "spec": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "litersNumeric": {
+          "type": "number"
+        },
+        "tehzabProductType": {
+          "type": "string",
+          "enum": ["tehzab", "distilled_water", "electrolyte"]
+        },
+        "warranty": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "inventoryItemId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "unitCost": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "code",
+        "category",
+        "label",
+        "price",
+        "spec",
+        "litersNumeric",
+        "tehzabProductType",
+        "warranty",
+        "inventoryItemId",
+        "unitCost",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CombinedBill": {
+      "title": "CombinedBill",
+      "description": "Unified multi-item POS bill combining multiple scanned shop items (Battery Sale, Charging, Tehzab, Terminal) into one receipt while syncing each item to its respective page.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "receiptNo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "billDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 20,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "mobileNumber": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "items": {
+          "type": "array",
+          "description": "Bounded list of 1..30 scanned line items included in this combined bill."
+        },
+        "itemCount": {
+          "type": "number"
+        },
+        "subtotal": {
+          "type": "number"
+        },
+        "discount": {
+          "type": "number"
+        },
+        "totalAmount": {
+          "type": "number"
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["paid", "pending"]
+        },
+        "paidCash": {
+          "type": "number",
+          "description": "Optional manual cash payment amount."
+        },
+        "paidBank": {
+          "type": "number",
+          "description": "Optional manual bank transfer payment amount."
+        },
+        "paidScrap": {
+          "type": "number",
+          "description": "Optional manual scrap battery allowance amount."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "receiptNo",
+        "billDate",
+        "customerName",
+        "mobileNumber",
+        "items",
+        "itemCount",
+        "subtotal",
+        "discount",
+        "totalAmount",
+        "paymentStatus",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ShopExpense": {
+      "title": "ShopExpense",
+      "description": "Daily shop expense (rozana kharcha) record with date, item/expense name, price/amount, and optional notes — save-only without individual receipt printing.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "expenseDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 20,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "expenseName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "amount": {
+          "type": "number"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "expenseDate",
+        "expenseName",
+        "amount",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/shops/{shopId}": {
+      "schema": { "$ref": "#/entities/ShopProfile" },
+      "description": "Shop profile and owner settings isolated strictly by shopId == request.auth.uid."
+    },
+    "/shops/{shopId}/inventory/{itemId}": {
+      "schema": { "$ref": "#/entities/InventoryItem" },
+      "description": "Private battery stock inventory belonging strictly to shopId."
+    },
+    "/shops/{shopId}/sales/{saleId}": {
+      "schema": { "$ref": "#/entities/BatterySale" },
+      "description": "Battery selling receipts belonging strictly to shopId."
+    },
+    "/shops/{shopId}/charging/{ticketId}": {
+      "schema": { "$ref": "#/entities/ChargingTicket" },
+      "description": "Battery charging job receipts and pickup tracking belonging strictly to shopId."
+    },
+    "/shops/{shopId}/returns/{returnId}": {
+      "schema": { "$ref": "#/entities/BatteryReturn" },
+      "description": "Battery return and warranty claim receipts belonging strictly to shopId."
+    },
+    "/shops/{shopId}/tehzabSales/{tehzabId}": {
+      "schema": { "$ref": "#/entities/TehzabSale" },
+      "description": "Battery acid (tehzab) and distilled water bills belonging strictly to shopId."
+    },
+    "/shops/{shopId}/terminalSales/{terminalId}": {
+      "schema": { "$ref": "#/entities/TerminalSale" },
+      "description": "Fast battery terminal sale entries belonging strictly to shopId."
+    },
+    "/shops/{shopId}/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/ShopExpense" },
+      "description": "Daily shop expense (kharcha) records belonging strictly to shopId."
+    },
+    "/shops/{shopId}/barcodeItems/{barcodeId}": {
+      "schema": { "$ref": "#/entities/ShopBarcodeItem" },
+      "description": "Shop-generated reusable barcode catalog items strictly isolated per shopId."
+    },
+    "/shops/{shopId}/combinedBills/{billId}": {
+      "schema": { "$ref": "#/entities/CombinedBill" },
+      "description": "Unified multi-item barcode POS receipts strictly isolated per shopId."
+    },
+    "/shops/{shopId}/warrantyClaims/{claimId}": {
+      "schema": { "$ref": "#/entities/WarrantyClaim" },
+      "description": "Immutable one-time battery warranty claim and removal records belonging strictly to shopId."
+    },
+    "/shops/{shopId}/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ShopActivityLog" },
+      "description": "Immutable, non-deletable shop activity notification log strictly isolated per shopId."
+    },
+    "/remoteScanners/{sessionId}": {
+      "schema": { "$ref": "#/entities/RemoteScannerSession" },
+      "description": "Short-lived wireless mobile-camera pairing session owned strictly by ownerId."
+    },
+    "/remoteScanners/{sessionId}/scans/{scanId}": {
+      "schema": { "$ref": "#/entities/RemoteScanEvent" },
+      "description": "Real-time QR scan events pushed from a paired mobile camera to the PC POS."
+    }
+  }
+}

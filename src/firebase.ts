@@ -1,0 +1,137 @@
+import { initializeApp } from 'firebase/app';
+import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  memoryLocalCache,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  type Firestore,
+  type FirestoreSettings,
+} from 'firebase/firestore';
+import firebaseConfig from '../firebase-applet-config.json';
+
+const app = initializeApp(firebaseConfig);
+
+function createFirestoreClient(): Firestore {
+  const databaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+
+  // Use native XHR transport (useFetchStreams: false) + auto long-polling + persistent multi-tab cache.
+  // Disabling Fetch streams prevents @firebase/webchannel-wrapper from throwing unhandled
+  // "AbortError: signal is aborted without reason" when closing or recycling channels.
+  try {
+    const persistentSettings = {
+      experimentalAutoDetectLongPolling: true,
+      useFetchStreams: false,
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    } as FirestoreSettings;
+    return databaseId
+      ? initializeFirestore(app, persistentSettings, databaseId)
+      : initializeFirestore(app, persistentSettings);
+  } catch {
+    try {
+      const memorySettings = {
+        experimentalAutoDetectLongPolling: true,
+        useFetchStreams: false,
+        localCache: memoryLocalCache(),
+      } as FirestoreSettings;
+      return databaseId
+        ? initializeFirestore(app, memorySettings, databaseId)
+        : initializeFirestore(app, memorySettings);
+    } catch {
+      return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+    }
+  }
+}
+
+export const db = createFirestoreClient();
+export const auth = getAuth(app);
+export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+async function testConnection() {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      // Retry once after brief warm-up delay in case long-polling handshake is still initializing
+      await new Promise((resolve) => setTimeout(resolve, 1800));
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return;
+      }
+      try {
+        await getDocFromServer(doc(db, 'test', 'connection'));
+      } catch (retryError) {
+        if (
+          retryError instanceof Error &&
+          retryError.message.includes('the client is offline')
+        ) {
+          console.warn(
+            'Firestore server unreachable right now; continuing with local cache until connection recovers.'
+          );
+        }
+      }
+    }
+  }
+}
+
+void testConnection();

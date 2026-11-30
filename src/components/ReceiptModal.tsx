@@ -1,0 +1,1218 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Printer,
+  X,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  Stamp,
+  Clock,
+  Zap,
+  ShieldAlert,
+  AlertTriangle,
+} from 'lucide-react';
+import { QRCodeCanvas, QRCodeSVG } from 'qrcode.react';
+import { useShop } from '../context/ShopContext';
+import type { ReceiptData, ShopProfile } from '../types/pos';
+import { formatDateDisplay } from '../utils/validation';
+import { evaluateBatteryWarranty } from '../utils/warranty';
+import {
+  buildPublicBillPayload,
+  encodeBillToUrl,
+  formatCompactWarranty,
+  formatReceiptNumber,
+  formatReceiptTimestamp,
+  renderBillToPngDataUrl,
+  resolveReceiptConditions,
+  resolveReceiptServedBy,
+  resolveReceiptShopName,
+} from '../utils/qrBill';
+import { ShopBrandLogo } from './ShopBrandLogo';
+
+type PrintPaperSize = '58mm' | '80mm' | 'large';
+
+const PRINT_SIZE_STORAGE_KEY = 'al_makka_print_paper_size';
+export const INSTANT_PRINT_STORAGE_KEY = 'al_makka_instant_print_on_save';
+const DYNAMIC_PAGE_STYLE_ID = 'al-makka-print-page-style';
+const PX_TO_MM = 25.4 / 96;
+
+function getSavedPaperSize(): PrintPaperSize {
+  try {
+    const saved = localStorage.getItem(PRINT_SIZE_STORAGE_KEY);
+    if (saved === '58mm' || saved === '80mm' || saved === 'large') {
+      return saved;
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+  return '80mm';
+}
+
+export function isInstantPrintEnabled(): boolean {
+  try {
+    return localStorage.getItem(INSTANT_PRINT_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+const RETURN_TYPE_LABELS: Record<string, string> = {
+  warranty_claim: 'Warranty Replacement',
+  cash_refund: 'Cash Refund',
+  exchange: 'Battery Exchange',
+  defective_return: 'Defective Company Return',
+};
+
+const TEHZAB_TYPE_LABELS: Record<string, string> = {
+  tehzab: 'Battery Acid (Tehzab)',
+  distilled_water: 'Distilled Battery Water',
+  electrolyte: 'Gravity Electrolyte',
+};
+
+const ReceiptPaperBody = React.memo(function ReceiptPaperBody({
+  receipt,
+  shopProfile,
+  paperSize,
+  combinedChargingReceivedDate,
+}: {
+  receipt: ReceiptData;
+  shopProfile: ShopProfile;
+  paperSize: PrintPaperSize;
+  combinedChargingReceivedDate?: string | null;
+}) {
+  const currency = shopProfile.currency || 'Rs.';
+  const isLarge = paperSize === 'large';
+  const is58 = paperSize === '58mm';
+
+  const shopFullName = resolveReceiptShopName(shopProfile.shopName);
+  const shopEmail = (shopProfile.shopEmail || shopProfile.email || '').trim();
+  const proprietorName = (shopProfile.proprietorName || shopProfile.username || '').trim();
+  const servedBy = resolveReceiptServedBy(shopProfile.servedBy);
+  const receiptConditions = useMemo(
+    () => resolveReceiptConditions(shopProfile.receiptFooter),
+    [shopProfile.receiptFooter]
+  );
+
+  const receiptNo = receipt.data.receiptNo;
+  const qrValue = receiptNo.trim().toUpperCase();
+  // Version 1 (21x21) Alphanumeric holds 20 chars at Level M (high thermal tolerance) & 25 at Level L
+  const qrLevel: 'L' | 'M' = qrValue.length <= 20 ? 'M' : 'L';
+  const qrSize = isLarge ? 108 : is58 ? 78 : 92;
+
+  const dateStr =
+    receipt.kind === 'combined'
+      ? receipt.data.billDate
+      : receipt.kind === 'charging'
+      ? receipt.data.dropDate
+      : receipt.kind === 'return'
+      ? receipt.data.returnDate
+      : receipt.kind === 'warranty_claim'
+      ? receipt.data.claimDate
+      : receipt.data.saleDate;
+
+  const orderTimestamp = useMemo(
+    () => formatReceiptTimestamp(dateStr, receipt.data.createdAt),
+    [dateStr, receipt.data.createdAt]
+  );
+
+  const batteryWarranty = useMemo(
+    () => (receipt.kind === 'battery' ? evaluateBatteryWarranty(receipt.data) : null),
+    [receipt]
+  );
+
+  const totalValue =
+    receipt.kind === 'combined'
+      ? receipt.data.totalAmount
+      : receipt.kind === 'charging'
+      ? receipt.data.amount
+      : receipt.kind === 'return'
+      ? receipt.data.refundAmount
+      : receipt.kind === 'warranty_claim'
+      ? 0
+      : receipt.data.totalAmount;
+
+  const isBatterySale = receipt.kind === 'battery';
+
+  // Scrap / Bank / Cash deduction breakdown EXCLUSIVELY for Battery Selling
+  const { paidScrap, paidBank, paidCash } = useMemo(() => {
+    if (receipt.kind === 'battery') {
+      return {
+        paidScrap: Math.max(0, Number(receipt.data.paidScrap) || 0),
+        paidBank: Math.max(0, Number(receipt.data.paidBank) || 0),
+        paidCash: Math.max(0, Number(receipt.data.paidCash) || 0),
+      };
+    }
+    return { paidScrap: 0, paidBank: 0, paidCash: 0 };
+  }, [receipt]);
+
+  const hasAnyPayment = paidScrap > 0 || paidBank > 0 || paidCash > 0;
+  const totalDeducted = paidScrap + paidBank + paidCash;
+  const rawRemaining = totalValue - totalDeducted;
+
+  // Structured Product Details rows: Product / Battery | Qty | Warr | Amount
+  const productRows = useMemo(() => {
+    if (receipt.kind === 'combined') {
+      return receipt.data.items.map((it) => ({
+        name:
+          it.spec && !it.label.toLowerCase().includes(it.spec.toLowerCase())
+            ? `${it.label} ${it.spec}`
+            : it.label,
+        sub: it.quantity > 1 ? `@ ${formatReceiptNumber(it.unitPrice)}` : undefined,
+        qty: String(it.quantity),
+        warr: formatCompactWarranty(it.warranty),
+        amount: formatReceiptNumber(it.lineTotal),
+        rawAmount: it.lineTotal,
+      }));
+    }
+    if (receipt.kind === 'battery') {
+      const s = receipt.data;
+      const cleanSpec = s.capacityAh.trim();
+      const specSuffix =
+        cleanSpec && cleanSpec !== '-'
+          ? ` ${/^\d+(\.\d+)?$/.test(cleanSpec) ? `${cleanSpec}Ah` : cleanSpec}`
+          : '';
+      const name = `${s.batteryName}${specSuffix}`;
+      const lineAmount = s.unitPrice * s.quantity;
+      return [
+        {
+          name,
+          sub: s.quantity > 1 ? `@ ${formatReceiptNumber(s.unitPrice)}` : undefined,
+          qty: String(s.quantity),
+          warr: formatCompactWarranty(s.warranty),
+          amount: formatReceiptNumber(lineAmount),
+          rawAmount: lineAmount,
+        },
+      ];
+    }
+    if (receipt.kind === 'charging') {
+      const c = receipt.data;
+      const name = `${c.batteryName}${c.voltage ? ` ${c.voltage}` : ''} (Charging)`;
+      return [
+        {
+          name,
+          sub: undefined,
+          qty: '1',
+          warr: '—',
+          amount: formatReceiptNumber(c.amount),
+          rawAmount: c.amount,
+        },
+      ];
+    }
+    if (receipt.kind === 'tehzab') {
+      const t = receipt.data;
+      const label = TEHZAB_TYPE_LABELS[t.productType] || 'Tehzab';
+      return [
+        {
+          name: `${label} ${t.litersLabel}`,
+          sub: t.quantity > 1 ? `@ ${formatReceiptNumber(t.unitPrice)}` : undefined,
+          qty: String(t.quantity),
+          warr: '—',
+          amount: formatReceiptNumber(t.totalAmount),
+          rawAmount: t.totalAmount,
+        },
+      ];
+    }
+    if (receipt.kind === 'return') {
+      const r = receipt.data;
+      const name = `${r.batteryName}${r.capacityAh ? ` ${r.capacityAh}Ah` : ''}`;
+      return [
+        {
+          name,
+          sub: undefined,
+          qty: String(r.quantity),
+          warr: '—',
+          amount: formatReceiptNumber(r.refundAmount),
+          rawAmount: r.refundAmount,
+        },
+      ];
+    }
+    const w = receipt.data;
+    const name = `${w.batteryName}${w.capacityAh ? ` ${w.capacityAh}Ah` : ''}`;
+    return [
+      {
+        name,
+        sub: undefined,
+        qty: '1',
+        warr: formatCompactWarranty(w.warrantyPeriod),
+        amount: formatReceiptNumber(0),
+        rawAmount: 0,
+      },
+    ];
+  }, [receipt]);
+
+  const grossSubtotal = useMemo(
+    () => productRows.reduce((sum, r) => sum + r.rawAmount, 0),
+    [productRows]
+  );
+
+  const combinedWarranties = useMemo(() => {
+    if (receipt.kind !== 'combined') return '';
+    const list = receipt.data.items
+      .filter((it) => it.warranty && !/^(no|none|no warranty|n\/a|-|0)$/i.test(it.warranty.trim()))
+      .map((it) => it.warranty);
+    return Array.from(new Set(list)).join(', ');
+  }, [receipt]);
+
+  const discountAmount =
+    receipt.kind === 'battery' || receipt.kind === 'combined'
+      ? Math.max(0, receipt.data.discount || 0)
+      : 0;
+
+  const customerMobile =
+    'mobileNumber' in receipt.data && receipt.data.mobileNumber
+      ? receipt.data.mobileNumber
+      : '—';
+
+  const customerTableRows = useMemo(() => {
+    const rows: { label: string; value: string; mono?: boolean }[] = [
+      { label: 'Bill No.', value: receiptNo, mono: true },
+      { label: 'Customer Name', value: receipt.data.customerName || 'Walk-in Customer' },
+      { label: 'Date', value: orderTimestamp, mono: true },
+      { label: 'Customer No.', value: customerMobile, mono: true },
+    ];
+    if (receipt.kind === 'battery') {
+      const wVal =
+        receipt.data.warranty &&
+        !/^(no|none|no warranty|n\/a|-|0)$/i.test(receipt.data.warranty.trim())
+          ? receipt.data.warranty
+          : 'No Warranty';
+      rows.push({ label: 'Warranty', value: wVal });
+    } else if (receipt.kind === 'combined') {
+      rows.push({
+        label: 'Warranty',
+        value: combinedWarranties || 'No Warranty',
+      });
+    } else if (receipt.kind === 'charging') {
+      rows.push({
+        label: 'Status',
+        value: receipt.data.paymentStatus === 'paid' ? 'Paid' : 'Pay on Pickup',
+      });
+    } else if (receipt.kind === 'return') {
+      rows.push({
+        label: 'Return Type',
+        value: RETURN_TYPE_LABELS[receipt.data.returnType] || 'Return',
+      });
+    } else if (receipt.kind === 'warranty_claim') {
+      rows.push({
+        label: 'Original Bill',
+        value: receipt.data.originalReceiptNo,
+        mono: true,
+      });
+    }
+    return rows;
+  }, [receipt, receiptNo, orderTimestamp, customerMobile, combinedWarranties]);
+
+  const showWarrantyOut =
+    (receipt.kind === 'battery' && batteryWarranty?.state === 'warranty_out') ||
+    receipt.kind === 'warranty_claim';
+  const showWarrantyExpired =
+    receipt.kind === 'battery' && batteryWarranty?.state === 'expired';
+  const showChargingReceived =
+    (receipt.kind === 'charging' && receipt.data.status === 'delivered') ||
+    (receipt.kind === 'combined' &&
+      combinedChargingReceivedDate !== null &&
+      combinedChargingReceivedDate !== undefined);
+
+  const penDashText = isLarge ? '______________' : is58 ? '_________' : '___________';
+  const cellPad = isLarge ? 'px-2.5 py-1.5' : is58 ? 'px-1 py-0.5' : 'px-1.5 py-1';
+  const bracketArmClass = isLarge ? 'w-3.5 h-3.5' : is58 ? 'w-2.5 h-2.5' : 'w-3 h-3';
+
+  return (
+    <div
+      className={`bg-white text-slate-950 font-sans w-full ${
+        isLarge
+          ? 'text-[13.5px] leading-snug'
+          : is58
+          ? 'text-[9.5px] leading-[1.3]'
+          : 'text-[11.5px] leading-[1.35]'
+      }`}
+    >
+      {/* 1. TOP CENTER LOGO ICON ONLY (No duplicate shop name) + EDITABLE SHOP HEADER */}
+      <div
+        className={`receipt-keep-together flex flex-col items-center text-center ${
+          isLarge ? 'pb-3 space-y-0.5' : is58 ? 'pb-1.5 space-y-0.5' : 'pb-2 space-y-0.5'
+        }`}
+      >
+        <ShopBrandLogo
+          variant="thermal"
+          iconOnly
+          size={isLarge ? 'lg' : is58 ? 'sm' : 'md'}
+          className="mb-0.5"
+        />
+        <p
+          className={`font-extrabold text-slate-950 font-display tracking-tight break-words ${
+            isLarge ? 'text-[19px]' : is58 ? 'text-[11.5px]' : 'text-[14px]'
+          }`}
+        >
+          {shopFullName}
+        </p>
+        {shopProfile.phone && (
+          <p className="font-mono-num font-medium text-slate-950">
+            Phone: {shopProfile.phone}
+          </p>
+        )}
+        {shopProfile.mobileNumber && (
+          <p className="font-mono-num font-medium text-slate-950">
+            Mobile: {shopProfile.mobileNumber}
+          </p>
+        )}
+        {shopEmail && (
+          <p className="font-medium text-slate-950 break-all">Email: {shopEmail}</p>
+        )}
+        {proprietorName && (
+          <p className="font-medium text-slate-950">Proprietor: {proprietorName}</p>
+        )}
+        <p className="font-bold text-slate-950">{servedBy}</p>
+        {shopProfile.address && (
+          <p className="font-medium text-slate-950 break-words">{shopProfile.address}</p>
+        )}
+      </div>
+
+      {/* 2. BORDERED CUSTOMER DETAILS TABLE */}
+      <div className={`receipt-keep-together ${isLarge ? 'mb-3' : is58 ? 'mb-1.5' : 'mb-2'}`}>
+        <table className="w-full border-collapse border border-slate-950">
+          <tbody>
+            {customerTableRows.map((row, idx) => (
+              <tr key={row.label} className={idx > 0 ? 'border-t border-slate-950' : ''}>
+                <td
+                  className={`${cellPad} font-bold text-slate-950 border-r border-slate-950 whitespace-nowrap w-[38%]`}
+                >
+                  {row.label}
+                </td>
+                <td
+                  className={`${cellPad} font-semibold text-slate-950 break-words ${
+                    row.mono ? 'font-mono-num' : ''
+                  }`}
+                >
+                  {row.value}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* 3. PRODUCT DETAILS TABLE (SOLID DARK BLACK HEADER) */}
+      <div className={`receipt-keep-together ${isLarge ? 'mb-2.5' : is58 ? 'mb-1.5' : 'mb-2'}`}>
+        <table className="w-full border-collapse border border-slate-950">
+          <thead>
+            <tr className="receipt-dark-header bg-slate-950 text-white">
+              <th
+                className={`${cellPad} text-left font-bold border-r border-slate-950`}
+              >
+                {is58 ? 'Product' : 'Product / Battery'}
+              </th>
+              <th
+                className={`${cellPad} text-center font-bold border-r border-slate-950 whitespace-nowrap w-[12%]`}
+              >
+                Qty
+              </th>
+              <th
+                className={`${cellPad} text-center font-bold border-r border-slate-950 whitespace-nowrap w-[16%]`}
+              >
+                Warr
+              </th>
+              <th
+                className={`${cellPad} text-right font-bold whitespace-nowrap w-[26%]`}
+              >
+                Amount
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {productRows.map((row, idx) => (
+              <tr key={idx} className="border-t border-slate-950 align-top">
+                <td className={`${cellPad} font-semibold text-slate-950 border-r border-slate-950 break-words`}>
+                  <div>{row.name}</div>
+                  {row.sub && (
+                    <div className="font-mono-num text-[0.85em] font-medium text-slate-700 print:text-slate-950">
+                      {row.sub}
+                    </div>
+                  )}
+                </td>
+                <td
+                  className={`${cellPad} text-center font-mono-num font-semibold text-slate-950 border-r border-slate-950 whitespace-nowrap`}
+                >
+                  {row.qty}
+                </td>
+                <td
+                  className={`${cellPad} text-center font-mono-num font-semibold text-slate-950 border-r border-slate-950 whitespace-nowrap`}
+                >
+                  {row.warr}
+                </td>
+                <td
+                  className={`${cellPad} text-right font-mono-num font-bold text-slate-950 whitespace-nowrap`}
+                >
+                  {row.amount}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* 4. EXACT FINANCIAL DEDUCTION SUMMARY (Scrap/Bank/Cash EXCLUSIVELY for Battery Selling) */}
+      {receipt.kind !== 'warranty_claim' && (
+        <div className={`receipt-keep-together ${isLarge ? 'mb-3' : is58 ? 'mb-1.5' : 'mb-2'}`}>
+          <table className="w-full border-collapse border border-slate-950">
+            <tbody>
+              {isBatterySale ? (
+                <>
+                  <tr>
+                    <td className={`${cellPad} font-semibold text-slate-950`}>Subtotal</td>
+                    <td
+                      className={`${cellPad} text-right font-mono-num font-semibold text-slate-950 whitespace-nowrap`}
+                    >
+                      {formatReceiptNumber(grossSubtotal)}
+                    </td>
+                  </tr>
+                  <tr className="border-t border-slate-950">
+                    <td className={`${cellPad} font-semibold text-slate-950`}>Discount (-)</td>
+                    <td
+                      className={`${cellPad} text-right font-mono-num font-semibold text-slate-950 whitespace-nowrap`}
+                    >
+                      {discountAmount > 0 ? `-${formatReceiptNumber(discountAmount)}` : '0.00'}
+                    </td>
+                  </tr>
+                  <tr className="border-t-2 border-slate-950">
+                    <td className={`${cellPad} font-extrabold text-slate-950`}>Net Bill Total</td>
+                    <td
+                      className={`${cellPad} text-right font-mono-num font-extrabold text-slate-950 whitespace-nowrap`}
+                    >
+                      {formatReceiptNumber(totalValue)} {currency}
+                    </td>
+                  </tr>
+                  <tr className="border-t border-slate-950">
+                    <td className={`${cellPad} font-semibold text-slate-950`}>Scrap (-)</td>
+                    <td
+                      className={`${cellPad} text-right font-mono-num font-semibold text-slate-950 whitespace-nowrap`}
+                    >
+                      {paidScrap > 0 ? `-${formatReceiptNumber(paidScrap)}` : penDashText}
+                    </td>
+                  </tr>
+                  <tr className="border-t border-slate-950">
+                    <td className={`${cellPad} font-semibold text-slate-950`}>Bank (-)</td>
+                    <td
+                      className={`${cellPad} text-right font-mono-num font-semibold text-slate-950 whitespace-nowrap`}
+                    >
+                      {paidBank > 0 ? `-${formatReceiptNumber(paidBank)}` : penDashText}
+                    </td>
+                  </tr>
+                  <tr className="border-t border-slate-950">
+                    <td className={`${cellPad} font-semibold text-slate-950`}>Cash (-)</td>
+                    <td
+                      className={`${cellPad} text-right font-mono-num font-semibold text-slate-950 whitespace-nowrap`}
+                    >
+                      {paidCash > 0 ? `-${formatReceiptNumber(paidCash)}` : penDashText}
+                    </td>
+                  </tr>
+                  <tr className="receipt-dark-header bg-slate-950 text-white border-t-2 border-slate-950">
+                    <td className={`${cellPad} font-extrabold uppercase tracking-wide`}>
+                      {hasAnyPayment && rawRemaining < 0 ? 'CHANGE RETURN' : 'REMAINING AMOUNT'}
+                    </td>
+                    <td
+                      className={`${cellPad} text-right font-mono-num font-extrabold whitespace-nowrap`}
+                    >
+                      {!hasAnyPayment
+                        ? penDashText
+                        : rawRemaining > 0
+                        ? `${formatReceiptNumber(rawRemaining)} ${currency}`
+                        : rawRemaining === 0
+                        ? `0.00 ${currency} (PAID)`
+                        : `${formatReceiptNumber(Math.abs(rawRemaining))} ${currency}`}
+                    </td>
+                  </tr>
+                </>
+              ) : (
+                <>
+                  {receipt.kind === 'combined' && discountAmount > 0 && (
+                    <>
+                      <tr>
+                        <td className={`${cellPad} font-semibold text-slate-950`}>Subtotal</td>
+                        <td
+                          className={`${cellPad} text-right font-mono-num font-semibold text-slate-950 whitespace-nowrap`}
+                        >
+                          {formatReceiptNumber(grossSubtotal)}
+                        </td>
+                      </tr>
+                      <tr className="border-t border-slate-950">
+                        <td className={`${cellPad} font-semibold text-slate-950`}>Discount (-)</td>
+                        <td
+                          className={`${cellPad} text-right font-mono-num font-semibold text-slate-950 whitespace-nowrap`}
+                        >
+                          -{formatReceiptNumber(discountAmount)}
+                        </td>
+                      </tr>
+                    </>
+                  )}
+                  <tr className="receipt-dark-header bg-slate-950 text-white border-t border-slate-950">
+                    <td className={`${cellPad} font-extrabold uppercase tracking-wide`}>
+                      {receipt.kind === 'return' ? 'REFUND AMOUNT' : 'TOTAL AMOUNT'}
+                    </td>
+                    <td
+                      className={`${cellPad} text-right font-mono-num font-extrabold whitespace-nowrap`}
+                    >
+                      {formatReceiptNumber(totalValue)} {currency}
+                    </td>
+                  </tr>
+                </>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* 5. CONDITIONAL STAMPS (Only Shown When Active) */}
+      {showWarrantyOut && (
+        <div className="receipt-keep-together my-2 flex justify-center">
+          <div className="border-2 border-red-700 print:border-slate-950 px-3 py-1 bg-red-50 print:bg-white text-center">
+            <p
+              className={`inline-flex items-center justify-center gap-1 font-black uppercase tracking-[0.14em] text-red-700 print:text-slate-950 font-display ${
+                is58 ? 'text-[10.5px]' : 'text-xs'
+              }`}
+            >
+              <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+              <span>WARRANTY OUT</span>
+            </p>
+            <p className="font-mono-num font-bold text-[9px] text-red-900 print:text-slate-950 uppercase break-words">
+              {receipt.kind === 'warranty_claim'
+                ? `${formatDateDisplay(receipt.data.claimDate)} · ${receipt.data.diagnosticFault}`
+                : `${
+                    receipt.data.warrantyClaimedDate
+                      ? formatDateDisplay(receipt.data.warrantyClaimedDate)
+                      : 'CLAIMED'
+                  }${
+                    receipt.data.warrantyClaimReason
+                      ? ` · ${receipt.data.warrantyClaimReason}`
+                      : ''
+                  }`}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {showWarrantyExpired && (
+        <div className="receipt-keep-together my-2 flex justify-center">
+          <div className="border border-amber-700 print:border-slate-950 px-2.5 py-1 bg-amber-50 print:bg-white text-center">
+            <p className="inline-flex items-center justify-center gap-1 text-[9.5px] font-black uppercase tracking-wider text-amber-900 print:text-slate-950">
+              <AlertTriangle className="w-3 h-3 shrink-0" />
+              <span>
+                WARRANTY EXPIRED
+                {batteryWarranty?.expiryDate
+                  ? ` (${formatDateDisplay(batteryWarranty.expiryDate)})`
+                  : ''}
+              </span>
+            </p>
+          </div>
+        </div>
+      )}
+
+      {showChargingReceived && (
+        <div className="receipt-keep-together my-2 flex justify-center">
+          <div className="border-2 border-emerald-700 print:border-slate-950 px-3 py-1 bg-emerald-50 print:bg-white text-center">
+            <p
+              className={`inline-flex items-center justify-center gap-1 font-black uppercase tracking-[0.14em] text-emerald-800 print:text-slate-950 font-display ${
+                is58 ? 'text-[10.5px]' : 'text-xs'
+              }`}
+            >
+              <Stamp className="w-3.5 h-3.5 shrink-0" />
+              <span>RECEIVED</span>
+            </p>
+            {receipt.kind === 'charging' && receipt.data.deliveredDate && (
+              <p className="font-mono-num font-bold text-[9px] text-emerald-900 print:text-slate-950 uppercase">
+                {formatDateDisplay(receipt.data.deliveredDate)}
+              </p>
+            )}
+            {receipt.kind === 'combined' && combinedChargingReceivedDate && (
+              <p className="font-mono-num font-bold text-[9px] text-emerald-900 print:text-slate-950 uppercase">
+                {formatDateDisplay(combinedChargingReceivedDate)}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 6. ENGLISH SHOP TERMS & CONDITIONS */}
+      <div
+        className={`receipt-keep-together border-t border-dashed border-slate-950 ${
+          isLarge
+            ? 'pt-2.5 pb-2.5 text-[11.5px] leading-snug'
+            : is58
+            ? 'pt-1.5 pb-1.5 text-[8.2px] leading-[1.3]'
+            : 'pt-2 pb-2 text-[9.8px] leading-[1.35]'
+        }`}
+      >
+        <p className="font-extrabold uppercase tracking-wider text-slate-950 mb-1">
+          Terms &amp; Conditions:
+        </p>
+        <ul className="space-y-0.5 text-slate-950 font-medium list-none p-0 m-0">
+          {receiptConditions.map((cond, idx) => (
+            <li key={idx} className="flex items-start gap-1 break-words">
+              <span className="shrink-0 font-bold">•</span>
+              <span>{cond}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+
+      {/* 7. COMPACT, CRISP, CORNER-BRACKET FRAMED SCANNABLE QR CODE */}
+      <div
+        className={`receipt-keep-together flex flex-col items-center justify-center ${
+          isLarge ? 'pt-2 pb-1' : is58 ? 'pt-1.5 pb-0.5' : 'pt-2 pb-1'
+        }`}
+      >
+        <div
+          className={`relative inline-flex items-center justify-center bg-white ${
+            isLarge ? 'p-2' : is58 ? 'p-1.5' : 'p-1.5'
+          }`}
+        >
+          {/* 4 Sleek Scanner Corner L-Brackets */}
+          <span
+            aria-hidden="true"
+            className={`pointer-events-none absolute top-0 left-0 ${bracketArmClass} border-t-[2.5px] border-l-[2.5px] border-slate-950 rounded-tl-[2px]`}
+          />
+          <span
+            aria-hidden="true"
+            className={`pointer-events-none absolute top-0 right-0 ${bracketArmClass} border-t-[2.5px] border-r-[2.5px] border-slate-950 rounded-tr-[2px]`}
+          />
+          <span
+            aria-hidden="true"
+            className={`pointer-events-none absolute bottom-0 left-0 ${bracketArmClass} border-b-[2.5px] border-l-[2.5px] border-slate-950 rounded-bl-[2px]`}
+          />
+          <span
+            aria-hidden="true"
+            className={`pointer-events-none absolute bottom-0 right-0 ${bracketArmClass} border-b-[2.5px] border-r-[2.5px] border-slate-950 rounded-br-[2px]`}
+          />
+
+          <QRCodeSVG
+            value={qrValue}
+            size={qrSize}
+            level={qrLevel}
+            marginSize={2}
+            bgColor="#FFFFFF"
+            fgColor="#000000"
+            shapeRendering="crispEdges"
+            className="block aspect-square"
+          />
+        </div>
+
+        <p
+          className={`font-mono-num font-bold text-slate-950 mt-1.5 ${
+            isLarge ? 'text-[12px]' : is58 ? 'text-[8.5px]' : 'text-[10px]'
+          }`}
+        >
+          Order {receiptNo}
+        </p>
+        <p
+          className={`font-medium text-slate-700 print:text-slate-950 ${
+            isLarge ? 'text-[10.5px]' : is58 ? 'text-[7.5px]' : 'text-[8.8px]'
+          }`}
+        >
+          Scan QR to verify bill record
+        </p>
+      </div>
+    </div>
+  );
+});
+
+export function ReceiptModal() {
+  const {
+    activeReceipt,
+    autoPrintReceipt,
+    setActiveReceipt,
+    clearAutoPrint,
+    shopProfile,
+    sales,
+    chargingTickets,
+    combinedBills,
+    deliverChargingTicket,
+    deliverCombinedBillCharging,
+    logActivity,
+  } = useShop();
+
+  const [paperSize, setPaperSize] = useState<PrintPaperSize>(getSavedPaperSize);
+  const [instantPrintOnSave, setInstantPrintOnSave] = useState<boolean>(isInstantPrintEnabled);
+  const [pendingPngExport, setPendingPngExport] = useState(false);
+
+  const hiddenQrCanvasRef = useRef<HTMLDivElement | null>(null);
+  const printPortalRef = useRef<HTMLDivElement | null>(null);
+  const printingLockRef = useRef(false);
+  const lastAutoPrintedKeyRef = useRef<string | null>(null);
+
+  const handleSelectPaperSize = (size: PrintPaperSize) => {
+    setPaperSize(size);
+    try {
+      localStorage.setItem(PRINT_SIZE_STORAGE_KEY, size);
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  const handleToggleInstantPrint = () => {
+    setInstantPrintOnSave((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(INSTANT_PRINT_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  // Always reflect live charging & battery warranty status (RECEIVED / WARRANTY OUT stamps) from Firestore
+  const liveReceipt: ReceiptData | null = useMemo(() => {
+    if (!activeReceipt) return null;
+    if (activeReceipt.kind === 'combined') {
+      const latest = combinedBills.find((b) => b.id === activeReceipt.data.id);
+      if (latest) {
+        return { kind: 'combined', data: latest };
+      }
+    }
+    if (activeReceipt.kind === 'charging') {
+      const latest = chargingTickets.find((t) => t.id === activeReceipt.data.id);
+      if (latest) {
+        return { kind: 'charging', data: latest };
+      }
+    }
+    if (activeReceipt.kind === 'battery') {
+      const latest = sales.find((s) => s.id === activeReceipt.data.id);
+      if (latest) {
+        return { kind: 'battery', data: latest };
+      }
+    }
+    return activeReceipt;
+  }, [activeReceipt, combinedBills, chargingTickets, sales]);
+
+  const qrUrl = useMemo(() => {
+    if (!liveReceipt || !shopProfile) return '';
+    return encodeBillToUrl(liveReceipt, shopProfile);
+  }, [liveReceipt, shopProfile]);
+
+  /**
+   * Synchronize @page print dimensions synchronously from the exact measured height of the
+   * off-screen thermal print portal. Guarantees continuous roll printers (58mm / 80mm) receive
+   * ONE exact-length receipt without page breaks or paper waste.
+   */
+  const syncDynamicPrintPageStyle = useCallback((size: PrintPaperSize) => {
+    if (typeof document === 'undefined') return;
+    let styleEl = document.getElementById(DYNAMIC_PAGE_STYLE_ID) as HTMLStyleElement | null;
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = DYNAMIC_PAGE_STYLE_ID;
+      document.head.appendChild(styleEl);
+    }
+
+    if (size === 'large') {
+      styleEl.textContent = `@media print { @page { size: A4 portrait; margin: 10mm; } }`;
+      return;
+    }
+
+    const rollWidthMm = size === '58mm' ? 58 : 80;
+    const portalEl = printPortalRef.current;
+    const measuredPx = portalEl
+      ? Math.max(portalEl.scrollHeight, portalEl.getBoundingClientRect().height)
+      : 0;
+    // Exact CSS px -> mm + 6mm bottom cutter margin so short compact bills waste zero paper
+    const exactHeightMm =
+      measuredPx > 0 ? Math.max(66, Math.ceil(measuredPx * PX_TO_MM) + 6) : 120;
+
+    styleEl.textContent = `@media print { @page { size: ${rollWidthMm}mm ${exactHeightMm}mm; margin: 0mm; } }`;
+  }, []);
+
+  // Keep dynamic @page dimensions synced immediately before paint whenever content or size changes
+  useLayoutEffect(() => {
+    if (!liveReceipt || !shopProfile) return;
+    syncDynamicPrintPageStyle(paperSize);
+  }, [liveReceipt, shopProfile, paperSize, syncDynamicPrintPageStyle]);
+
+  // Clean up dynamic @page style when ReceiptModal closes so other views print normally
+  useEffect(() => {
+    if (liveReceipt) return;
+    lastAutoPrintedKeyRef.current = null;
+    setPendingPngExport(false);
+    const existing = document.getElementById(DYNAMIC_PAGE_STYLE_ID);
+    if (existing) {
+      existing.remove();
+    }
+  }, [liveReceipt]);
+
+  useEffect(() => {
+    return () => {
+      const existing = document.getElementById(DYNAMIC_PAGE_STYLE_ID);
+      if (existing) {
+        existing.remove();
+      }
+    };
+  }, []);
+
+  // Zero-lag single-fire print helper: measures & invokes window.print() immediately
+  const triggerPrintOnce = useCallback(() => {
+    if (printingLockRef.current) return;
+    printingLockRef.current = true;
+    syncDynamicPrintPageStyle(paperSize);
+
+    if (liveReceipt) {
+      const kindLabel =
+        liveReceipt.kind === 'combined'
+          ? 'Combined POS'
+          : liveReceipt.kind === 'battery'
+          ? 'Battery Sale'
+          : liveReceipt.kind === 'charging'
+          ? 'Charging'
+          : liveReceipt.kind === 'return'
+          ? 'Return'
+          : liveReceipt.kind === 'warranty_claim'
+          ? 'Warranty Claim'
+          : 'Tehzab';
+      const sizeLabel = paperSize === 'large' ? 'A4' : paperSize;
+      void logActivity({
+        category: 'print',
+        action: 'bill_print',
+        title: `Bill Printed (${sizeLabel})`,
+        detail: `${kindLabel} bill for ${liveReceipt.data.customerName} printed on ${sizeLabel} layout.`,
+        refNo: liveReceipt.data.receiptNo,
+      });
+    }
+
+    const releaseLock = () => {
+      printingLockRef.current = false;
+    };
+
+    window.addEventListener('afterprint', releaseLock, { once: true });
+    window.setTimeout(releaseLock, 900);
+
+    // Invoke browser print dialog directly with zero artificial animation-frame delay
+    window.print();
+  }, [paperSize, syncDynamicPrintPageStyle, liveReceipt, logActivity]);
+
+  // Instant auto-print after single paint frame when triggered from Print buttons or Auto-Print mode
+  useEffect(() => {
+    if (!liveReceipt || !autoPrintReceipt) return;
+    const printKey = `${liveReceipt.kind}:${liveReceipt.data.id}:${liveReceipt.data.receiptNo}`;
+    if (lastAutoPrintedKeyRef.current === printKey) return;
+    lastAutoPrintedKeyRef.current = printKey;
+
+    const raf = requestAnimationFrame(() => {
+      clearAutoPrint();
+      triggerPrintOnce();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [liveReceipt, autoPrintReceipt, clearAutoPrint, triggerPrintOnce]);
+
+  // Lazy PNG bill export: only mounts the hidden 360px QRCodeCanvas when user clicks "Save Img"
+  useEffect(() => {
+    if (!pendingPngExport || !liveReceipt || !shopProfile) return;
+    const raf = requestAnimationFrame(() => {
+      try {
+        const payload = buildPublicBillPayload(liveReceipt, shopProfile);
+        const qrCanvas = hiddenQrCanvasRef.current?.querySelector('canvas') || null;
+        const pngUrl = renderBillToPngDataUrl(payload, qrCanvas);
+        if (pngUrl) {
+          const link = document.createElement('a');
+          link.href = pngUrl;
+          link.download = `${(shopProfile.shopName || 'Al-Makka-Battery').replace(/[^a-z0-9]+/gi, '-')}-${liveReceipt.data.receiptNo}.png`;
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+        }
+      } finally {
+        setPendingPngExport(false);
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [pendingPngExport, liveReceipt, shopProfile]);
+
+  // Fast keyboard shortcuts: Enter = Print Immediately, Esc = Close
+  useEffect(() => {
+    if (!liveReceipt) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setActiveReceipt(null);
+      } else if (e.key === 'Enter' && !e.shiftKey) {
+        const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
+        if (activeTag === 'BUTTON' || activeTag === 'A' || activeTag === 'INPUT') {
+          return;
+        }
+        e.preventDefault();
+        triggerPrintOnce();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [liveReceipt, setActiveReceipt, triggerPrintOnce]);
+
+  const combinedLinkedCharging = useMemo(() => {
+    if (!liveReceipt || liveReceipt.kind !== 'combined') return [];
+    return liveReceipt.data.items
+      .filter((it) => it.category === 'charging')
+      .map(
+        (it) =>
+          chargingTickets.find((t) => it.linkedDocId && t.id === it.linkedDocId) ||
+          chargingTickets.find(
+            (t) =>
+              it.linkedReceiptNo &&
+              t.receiptNo.toLowerCase() === it.linkedReceiptNo.toLowerCase()
+          )
+      )
+      .filter((t): t is NonNullable<typeof t> => Boolean(t));
+  }, [liveReceipt, chargingTickets]);
+
+  const combinedHasPendingCharging =
+    liveReceipt?.kind === 'combined' &&
+    combinedLinkedCharging.some((t) => t.status !== 'delivered');
+  const combinedAllChargingReceived =
+    liveReceipt?.kind === 'combined' &&
+    combinedLinkedCharging.length > 0 &&
+    !combinedHasPendingCharging;
+  const combinedChargingReceivedDate = combinedAllChargingReceived
+    ? combinedLinkedCharging
+        .map((t) => t.deliveredDate)
+        .filter(Boolean)
+        .sort()
+        .slice(-1)[0] || ''
+    : null;
+
+  if (!liveReceipt || !shopProfile) return null;
+
+  const isChargingReceived =
+    (liveReceipt.kind === 'charging' && liveReceipt.data.status === 'delivered') ||
+    combinedAllChargingReceived;
+  const isChargingNotReceived =
+    (liveReceipt.kind === 'charging' && liveReceipt.data.status !== 'delivered') ||
+    combinedHasPendingCharging;
+  const liveBatteryWarranty =
+    liveReceipt.kind === 'battery' ? evaluateBatteryWarranty(liveReceipt.data) : null;
+  const isWarrantyOut =
+    liveReceipt.kind === 'warranty_claim' || liveBatteryWarranty?.state === 'warranty_out';
+  const isWarrantyExpired = liveBatteryWarranty?.state === 'expired';
+
+  const portalSizeClass =
+    paperSize === 'large'
+      ? 'thermal-large'
+      : paperSize === '58mm'
+      ? 'thermal-58mm'
+      : 'thermal-80mm';
+
+  return (
+    <>
+      {/* On-demand High-Res Ultra-Fast Version 1 QR Canvas (Mounted ONLY when Save Img is clicked) */}
+      {pendingPngExport && (
+        <div ref={hiddenQrCanvasRef} className="hidden" aria-hidden="true">
+          <QRCodeCanvas
+            value={liveReceipt.data.receiptNo.trim().toUpperCase()}
+            size={360}
+            level={liveReceipt.data.receiptNo.trim().length <= 20 ? 'M' : 'L'}
+            marginSize={2}
+            bgColor="#FFFFFF"
+            fgColor="#000000"
+          />
+        </div>
+      )}
+
+      {/* On-screen Interactive Preview Modal */}
+      <div
+        className="no-print fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Customer Receipt"
+      >
+        <div className="bg-white border border-slate-200 rounded-xl w-full max-w-[600px] shadow-2xl overflow-hidden my-auto">
+          {/* Top Action Toolbar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2.5 sm:py-3 border-b border-slate-200 bg-slate-50">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-slate-900">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>
+                {paperSize === 'large'
+                  ? 'Compact A4 Bill'
+                  : `${paperSize} Compact Bill`}
+              </span>
+              {isChargingReceived && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 border-2 border-emerald-700 bg-emerald-50 text-emerald-800 text-[10px] font-black uppercase tracking-wider rounded">
+                  <Stamp className="w-3 h-3" />
+                  RECEIVED
+                </span>
+              )}
+              {isChargingNotReceived && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 border border-red-300 bg-red-50 text-red-700 text-[10px] font-extrabold uppercase tracking-wider rounded">
+                  <Clock className="w-3 h-3" />
+                  NOT RECEIVED
+                </span>
+              )}
+              {isWarrantyOut && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 border-2 border-red-700 bg-red-50 text-red-700 text-[10px] font-black uppercase tracking-wider rounded">
+                  <ShieldAlert className="w-3 h-3" />
+                  WARRANTY OUT
+                </span>
+              )}
+              {isWarrantyExpired && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 border border-amber-500 bg-amber-50 text-amber-900 text-[10px] font-extrabold uppercase tracking-wider rounded">
+                  <AlertTriangle className="w-3 h-3" />
+                  EXPIRED
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div
+                className="inline-flex items-center p-0.5 bg-slate-200/80 rounded-md text-[11px]"
+                role="group"
+                aria-label="Paper size"
+              >
+                {(
+                  [
+                    { id: '58mm', label: '58mm' },
+                    { id: '80mm', label: '80mm' },
+                    { id: 'large', label: 'A4' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handleSelectPaperSize(opt.id)}
+                    className={`px-2.5 py-1 rounded font-mono-num font-semibold transition-colors cursor-pointer ${
+                      paperSize === opt.id
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={handleToggleInstantPrint}
+                title="Automatically trigger print dialog immediately after saving any new bill"
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-bold border rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                  instantPrintOnSave
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                    : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                <Zap className="w-3 h-3" />
+                Auto-Print: {instantPrintOnSave ? 'ON' : 'OFF'}
+              </button>
+
+              <button
+                type="button"
+                disabled={pendingPngExport}
+                onClick={() => setPendingPngExport(true)}
+                title="Download Bill as PNG Image"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Save Img
+              </button>
+
+              <button
+                type="button"
+                onClick={triggerPrintOnce}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                Print
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveReceipt(null)}
+                aria-label="Close receipt"
+                className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 rounded-lg transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Paper Preview Area (Matches Actual Printable Width of 58mm / 80mm / A4) */}
+          <div className="p-3 sm:p-4 bg-slate-100/85 flex justify-center max-h-[68vh] sm:max-h-[74vh] overflow-y-auto">
+            <div
+              className={`bg-white border border-slate-300 shadow-sm ${
+                paperSize === 'large'
+                  ? 'w-full max-w-[490px] p-4 sm:p-5'
+                  : paperSize === '58mm'
+                  ? 'w-[220px] px-4 py-3'
+                  : 'w-[302px] max-w-full px-4 py-3.5'
+              }`}
+            >
+              <ReceiptPaperBody
+                receipt={liveReceipt}
+                shopProfile={shopProfile}
+                paperSize={paperSize}
+                combinedChargingReceivedDate={combinedChargingReceivedDate}
+              />
+            </div>
+          </div>
+
+          {/* Footer Close Bar */}
+          <div className="px-3 sm:px-4 py-3 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-3">
+              <a
+                href={qrUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 hover:underline"
+              >
+                <ExternalLink className="w-3 h-3" />
+                Preview QR Bill
+              </a>
+              <span className="hidden sm:inline text-[11px] text-slate-400">
+                Press <kbd className="font-mono-num font-bold text-slate-600">Enter</kbd> to print ·{' '}
+                <kbd className="font-mono-num font-bold text-slate-600">Esc</kbd> to close
+              </span>
+              {isChargingNotReceived && liveReceipt.kind === 'charging' && (
+                <button
+                  type="button"
+                  onClick={() => void deliverChargingTicket(liveReceipt.data.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Mark Received
+                </button>
+              )}
+              {isChargingNotReceived && liveReceipt.kind === 'combined' && (
+                <button
+                  type="button"
+                  onClick={() => void deliverCombinedBillCharging(liveReceipt.data.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Mark Battery Received
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveReceipt(null)}
+              className="px-4 py-2 sm:py-1.5 text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Dedicated Print Portal Mounted Directly on document.body (Measured for Continuous Roll Height) */}
+      {createPortal(
+        <div
+          id="thermal-print-portal"
+          ref={printPortalRef}
+          className={portalSizeClass}
+          aria-hidden="true"
+        >
+          <ReceiptPaperBody
+            receipt={liveReceipt}
+            shopProfile={shopProfile}
+            paperSize={paperSize}
+            combinedChargingReceivedDate={combinedChargingReceivedDate}
+          />
+        </div>,
+        document.body
+      )}
+    </>
+  );
+}

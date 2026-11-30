@@ -1,0 +1,1057 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net — Default Deny All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Hardened Global Primitives
+    // =========================================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateString(d) {
+      return d is string && d.size() >= 10 && d.size() <= 20 && d.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidReceiptNo(r) {
+      return r is string && r.size() >= 1 && r.size() <= 40 && r.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // Master Gate: Verifies parent shop exists and belongs strictly to caller
+    function isShopOwner(shopId) {
+      return shopId == request.auth.uid
+        && exists(/databases/$(database)/documents/shops/$(shopId))
+        && get(/databases/$(database)/documents/shops/$(shopId)).data.ownerId == request.auth.uid;
+    }
+
+    // =========================================================================
+    // Entity Validation Blueprints (Synchronized with firebase-blueprint.json)
+    // =========================================================================
+
+    function isValidShopProfile(data) {
+      return data.keys().hasAll([
+          'ownerId', 'shopName', 'username', 'email', 'phone', 'address',
+          'currency', 'receiptFooter', 'defaultTehzabRatePerLiter', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'shopName', 'username', 'email', 'phone',
+          'mobileNumber', 'shopEmail', 'proprietorName', 'servedBy',
+          'address', 'currency', 'receiptFooter', 'defaultTehzabRatePerLiter',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.shopName is string && data.shopName.size() >= 1 && data.shopName.size() <= 100
+        && data.username is string && data.username.size() >= 1 && data.username.size() <= 60
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 120
+        && data.phone is string && data.phone.size() <= 30
+        && (!('mobileNumber' in data) || (data.mobileNumber is string && data.mobileNumber.size() <= 30))
+        && (!('shopEmail' in data) || (data.shopEmail is string && data.shopEmail.size() <= 120))
+        && (!('proprietorName' in data) || (data.proprietorName is string && data.proprietorName.size() <= 80))
+        && (!('servedBy' in data) || (data.servedBy is string && data.servedBy.size() <= 80))
+        && data.address is string && data.address.size() <= 250
+        && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
+        && data.receiptFooter is string && data.receiptFooter.size() <= 500
+        && data.defaultTehzabRatePerLiter is number && data.defaultTehzabRatePerLiter >= 0 && data.defaultTehzabRatePerLiter <= 1000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInventoryItem(data) {
+      return data.keys().hasAll([
+          'ownerId', 'batteryName', 'brand', 'capacityAh', 'voltage',
+          'purchasePrice', 'sellingPrice', 'quantity', 'minStockAlert',
+          'warrantyDefault', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'batteryName', 'brand', 'capacityAh', 'voltage',
+          'purchasePrice', 'sellingPrice', 'quantity', 'minStockAlert',
+          'warrantyDefault', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.batteryName is string && data.batteryName.size() >= 1 && data.batteryName.size() <= 120
+        && data.brand is string && data.brand.size() <= 80
+        && data.capacityAh is string && data.capacityAh.size() >= 1 && data.capacityAh.size() <= 30
+        && data.voltage is string && data.voltage.size() >= 1 && data.voltage.size() <= 20
+        && data.purchasePrice is number && data.purchasePrice >= 0 && data.purchasePrice <= 10000000
+        && data.sellingPrice is number && data.sellingPrice >= 0 && data.sellingPrice <= 10000000
+        && data.quantity is number && data.quantity >= 0 && data.quantity <= 1000000
+        && data.minStockAlert is number && data.minStockAlert >= 0 && data.minStockAlert <= 100000
+        && data.warrantyDefault is string && data.warrantyDefault.size() <= 60
+        && data.notes is string && data.notes.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBatterySale(data) {
+      return data.keys().hasAll([
+          'ownerId', 'receiptNo', 'saleDate', 'customerName', 'mobileNumber',
+          'inventoryItemId', 'batteryName', 'capacityAh', 'voltage', 'quantity',
+          'warranty', 'unitPrice', 'unitCost', 'discount', 'totalAmount', 'profit',
+          'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'receiptNo', 'saleDate', 'customerName', 'mobileNumber',
+          'inventoryItemId', 'batteryName', 'capacityAh', 'voltage', 'quantity',
+          'warranty', 'unitPrice', 'unitCost', 'discount', 'totalAmount', 'profit',
+          'paidCash', 'paidBank', 'paidScrap',
+          'notes', 'warrantyCardNo', 'warrantyStatus', 'warrantyClaimedDate',
+          'warrantyClaimReason', 'warrantyReplacementSerial', 'warrantyClaimId',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && isValidReceiptNo(data.receiptNo)
+        && isValidDateString(data.saleDate)
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100
+        && data.mobileNumber is string && data.mobileNumber.size() <= 30
+        && data.inventoryItemId is string && data.inventoryItemId.size() <= 128
+        && data.batteryName is string && data.batteryName.size() >= 1 && data.batteryName.size() <= 120
+        && data.capacityAh is string && data.capacityAh.size() >= 1 && data.capacityAh.size() <= 30
+        && data.voltage is string && data.voltage.size() <= 20
+        && data.quantity is number && data.quantity > 0 && data.quantity <= 10000
+        && data.warranty is string && data.warranty.size() <= 60
+        && data.unitPrice is number && data.unitPrice >= 0 && data.unitPrice <= 10000000
+        && data.unitCost is number && data.unitCost >= 0 && data.unitCost <= 10000000
+        && data.discount is number && data.discount >= 0 && data.discount <= 10000000
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 100000000
+        && data.profit is number && data.profit >= -100000000 && data.profit <= 100000000
+        && (!('paidCash' in data) || (data.paidCash is number && data.paidCash >= 0 && data.paidCash <= 100000000))
+        && (!('paidBank' in data) || (data.paidBank is number && data.paidBank >= 0 && data.paidBank <= 100000000))
+        && (!('paidScrap' in data) || (data.paidScrap is number && data.paidScrap >= 0 && data.paidScrap <= 100000000))
+        && data.notes is string && data.notes.size() <= 300
+        && (!('warrantyCardNo' in data) || (data.warrantyCardNo is string && data.warrantyCardNo.size() <= 60))
+        && (!('warrantyStatus' in data) || data.warrantyStatus in ['active', 'claimed', 'voided', 'none'])
+        && (!('warrantyClaimedDate' in data) || (data.warrantyClaimedDate is string && data.warrantyClaimedDate.size() <= 20))
+        && (!('warrantyClaimReason' in data) || (data.warrantyClaimReason is string && data.warrantyClaimReason.size() <= 300))
+        && (!('warrantyReplacementSerial' in data) || (data.warrantyReplacementSerial is string && data.warrantyReplacementSerial.size() <= 60))
+        && (!('warrantyClaimId' in data) || (data.warrantyClaimId is string && data.warrantyClaimId.size() <= 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChargingTicket(data) {
+      return data.keys().hasAll([
+          'ownerId', 'receiptNo', 'dropDate', 'customerName', 'mobileNumber',
+          'batteryName', 'voltage', 'amount', 'paymentStatus', 'status',
+          'deliveredDate', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'receiptNo', 'dropDate', 'customerName', 'mobileNumber',
+          'batteryName', 'voltage', 'amount', 'paymentStatus', 'status',
+          'deliveredDate', 'paidCash', 'paidBank', 'paidScrap', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && isValidReceiptNo(data.receiptNo)
+        && isValidDateString(data.dropDate)
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100
+        && data.mobileNumber is string && data.mobileNumber.size() <= 30
+        && data.batteryName is string && data.batteryName.size() >= 1 && data.batteryName.size() <= 120
+        && data.voltage is string && data.voltage.size() >= 1 && data.voltage.size() <= 30
+        && data.amount is number && data.amount >= 0 && data.amount <= 1000000
+        && data.paymentStatus in ['paid', 'pending']
+        && data.status in ['charging', 'ready', 'delivered']
+        && data.deliveredDate is string && data.deliveredDate.size() <= 30
+        && (!('paidCash' in data) || (data.paidCash is number && data.paidCash >= 0 && data.paidCash <= 100000000))
+        && (!('paidBank' in data) || (data.paidBank is number && data.paidBank >= 0 && data.paidBank <= 100000000))
+        && (!('paidScrap' in data) || (data.paidScrap is number && data.paidScrap >= 0 && data.paidScrap <= 100000000))
+        && data.notes is string && data.notes.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBatteryReturn(data) {
+      return data.keys().hasAll([
+          'ownerId', 'receiptNo', 'originalReceiptNo', 'returnDate',
+          'customerName', 'mobileNumber', 'batteryName', 'capacityAh',
+          'quantity', 'returnType', 'refundAmount', 'restocked',
+          'inventoryItemId', 'reason', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'receiptNo', 'originalReceiptNo', 'returnDate',
+          'customerName', 'mobileNumber', 'batteryName', 'capacityAh',
+          'quantity', 'returnType', 'refundAmount', 'restocked',
+          'inventoryItemId', 'reason', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && isValidReceiptNo(data.receiptNo)
+        && data.originalReceiptNo is string && data.originalReceiptNo.size() <= 40
+        && isValidDateString(data.returnDate)
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100
+        && data.mobileNumber is string && data.mobileNumber.size() <= 30
+        && data.batteryName is string && data.batteryName.size() >= 1 && data.batteryName.size() <= 120
+        && data.capacityAh is string && data.capacityAh.size() <= 30
+        && data.quantity is number && data.quantity > 0 && data.quantity <= 10000
+        && data.returnType in ['warranty_claim', 'cash_refund', 'exchange', 'defective_return']
+        && data.refundAmount is number && data.refundAmount >= 0 && data.refundAmount <= 100000000
+        && data.restocked is bool
+        && data.inventoryItemId is string && data.inventoryItemId.size() <= 128
+        && data.reason is string && data.reason.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTehzabSale(data) {
+      return data.keys().hasAll([
+          'ownerId', 'receiptNo', 'saleDate', 'customerName', 'mobileNumber',
+          'productType', 'litersLabel', 'litersNumeric', 'quantity',
+          'unitPrice', 'totalAmount', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'receiptNo', 'saleDate', 'customerName', 'mobileNumber',
+          'productType', 'litersLabel', 'litersNumeric', 'quantity',
+          'unitPrice', 'totalAmount', 'paidCash', 'paidBank', 'paidScrap',
+          'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && isValidReceiptNo(data.receiptNo)
+        && isValidDateString(data.saleDate)
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100
+        && data.mobileNumber is string && data.mobileNumber.size() <= 30
+        && data.productType in ['tehzab', 'distilled_water', 'electrolyte']
+        && data.litersLabel is string && data.litersLabel.size() >= 1 && data.litersLabel.size() <= 30
+        && data.litersNumeric is number && data.litersNumeric > 0 && data.litersNumeric <= 100000
+        && data.quantity is number && data.quantity > 0 && data.quantity <= 10000
+        && data.unitPrice is number && data.unitPrice >= 0 && data.unitPrice <= 1000000
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 100000000
+        && (!('paidCash' in data) || (data.paidCash is number && data.paidCash >= 0 && data.paidCash <= 100000000))
+        && (!('paidBank' in data) || (data.paidBank is number && data.paidBank >= 0 && data.paidBank <= 100000000))
+        && (!('paidScrap' in data) || (data.paidScrap is number && data.paidScrap >= 0 && data.paidScrap <= 100000000))
+        && data.notes is string && data.notes.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWarrantyClaim(data) {
+      return data.keys().hasAll([
+          'ownerId', 'receiptNo', 'saleId', 'originalReceiptNo', 'claimDate',
+          'originalSaleDate', 'customerName', 'mobileNumber', 'batteryName',
+          'capacityAh', 'warrantyPeriod', 'warrantyCardNo', 'oldBatterySerial',
+          'replacementSerial', 'claimAction', 'diagnosticFault', 'notes',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'receiptNo', 'saleId', 'originalReceiptNo', 'claimDate',
+          'originalSaleDate', 'customerName', 'mobileNumber', 'batteryName',
+          'capacityAh', 'warrantyPeriod', 'warrantyCardNo', 'oldBatterySerial',
+          'replacementSerial', 'claimAction', 'diagnosticFault', 'notes',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && isValidReceiptNo(data.receiptNo)
+        && isValidId(data.saleId)
+        && data.originalReceiptNo is string && data.originalReceiptNo.size() >= 1 && data.originalReceiptNo.size() <= 40
+        && isValidDateString(data.claimDate)
+        && isValidDateString(data.originalSaleDate)
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100
+        && data.mobileNumber is string && data.mobileNumber.size() <= 30
+        && data.batteryName is string && data.batteryName.size() >= 1 && data.batteryName.size() <= 120
+        && data.capacityAh is string && data.capacityAh.size() <= 30
+        && data.warrantyPeriod is string && data.warrantyPeriod.size() <= 60
+        && data.warrantyCardNo is string && data.warrantyCardNo.size() <= 60
+        && data.oldBatterySerial is string && data.oldBatterySerial.size() <= 60
+        && data.replacementSerial is string && data.replacementSerial.size() <= 60
+        && data.claimAction in ['replaced_removed', 'voided_removed', 'company_claim']
+        && data.diagnosticFault is string && data.diagnosticFault.size() >= 1 && data.diagnosticFault.size() <= 200
+        && data.notes is string && data.notes.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRemoteScannerSession(data) {
+      return data.keys().hasAll([
+          'ownerId', 'shopName', 'pairSecret', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'shopName', 'pairSecret', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.shopName is string && data.shopName.size() >= 1 && data.shopName.size() <= 100
+        && data.pairSecret is string && data.pairSecret.size() >= 24 && data.pairSecret.size() <= 64
+        && data.pairSecret.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.status in ['active', 'closed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRemoteScanEvent(data) {
+      return data.keys().hasAll([
+          'ownerId', 'pairSecret', 'eventType', 'scanCode', 'deviceLabel', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'pairSecret', 'eventType', 'scanCode', 'deviceLabel', 'createdAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.pairSecret is string && data.pairSecret.size() >= 24 && data.pairSecret.size() <= 64
+        && data.pairSecret.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.eventType in ['connect', 'scan']
+        && data.scanCode is string && data.scanCode.size() <= 600
+        && data.deviceLabel is string && data.deviceLabel.size() <= 60
+        && data.createdAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll([
+          'ownerId', 'category', 'action', 'title', 'detail',
+          'refNo', 'actorName', 'actorEmail', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'category', 'action', 'title', 'detail',
+          'refNo', 'actorName', 'actorEmail', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.category in ['sale', 'charging', 'tehzab', 'terminal', 'expense', 'return', 'inventory', 'warranty', 'barcode', 'print', 'search', 'security']
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 40
+        && data.action.matches('^[a-z_]+$')
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.detail is string && data.detail.size() <= 300
+        && data.refNo is string && data.refNo.size() <= 60
+        && data.actorName is string && data.actorName.size() <= 80
+        && data.actorEmail is string && data.actorEmail.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTerminalSale(data) {
+      return data.keys().hasAll([
+          'ownerId', 'saleDate', 'terminalName', 'price', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'saleDate', 'terminalName', 'price', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && isValidDateString(data.saleDate)
+        && data.terminalName is string && data.terminalName.size() >= 1 && data.terminalName.size() <= 120
+        && data.price is number && data.price >= 0 && data.price <= 10000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidShopExpense(data) {
+      return data.keys().hasAll([
+          'ownerId', 'expenseDate', 'expenseName', 'amount', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'expenseDate', 'expenseName', 'amount', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && isValidDateString(data.expenseDate)
+        && data.expenseName is string && data.expenseName.size() >= 1 && data.expenseName.size() <= 120
+        && data.amount is number && data.amount >= 0 && data.amount <= 10000000
+        && data.notes is string && data.notes.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBarcodeItem(data) {
+      return data.keys().hasAll([
+          'ownerId', 'code', 'category', 'label', 'price', 'spec',
+          'litersNumeric', 'tehzabProductType', 'warranty', 'inventoryItemId',
+          'unitCost', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'code', 'category', 'label', 'price', 'spec',
+          'litersNumeric', 'tehzabProductType', 'warranty', 'inventoryItemId',
+          'unitCost', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 40
+        && data.code.matches('^[A-Z0-9_\\-]+$')
+        && data.category in ['selling', 'charging', 'tehzab', 'terminal']
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 120
+        && data.price is number && data.price >= 0 && data.price <= 10000000
+        && data.spec is string && data.spec.size() <= 40
+        && data.litersNumeric is number && data.litersNumeric >= 0 && data.litersNumeric <= 100000
+        && data.tehzabProductType in ['tehzab', 'distilled_water', 'electrolyte']
+        && data.warranty is string && data.warranty.size() <= 60
+        && data.inventoryItemId is string && data.inventoryItemId.size() <= 128
+        && data.unitCost is number && data.unitCost >= 0 && data.unitCost <= 10000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCombinedBill(data) {
+      return data.keys().hasAll([
+          'ownerId', 'receiptNo', 'billDate', 'customerName', 'mobileNumber',
+          'items', 'itemCount', 'subtotal', 'discount', 'totalAmount',
+          'paymentStatus', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'receiptNo', 'billDate', 'customerName', 'mobileNumber',
+          'items', 'itemCount', 'subtotal', 'discount', 'totalAmount',
+          'paymentStatus', 'paidCash', 'paidBank', 'paidScrap',
+          'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && isValidReceiptNo(data.receiptNo)
+        && isValidDateString(data.billDate)
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100
+        && data.mobileNumber is string && data.mobileNumber.size() <= 30
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 30
+        && data.items[0] is map
+        && data.itemCount is number && data.itemCount >= 1 && data.itemCount <= 1000
+        && data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 100000000
+        && data.discount is number && data.discount >= 0 && data.discount <= 10000000
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 100000000
+        && data.paymentStatus in ['paid', 'pending']
+        && (!('paidCash' in data) || (data.paidCash is number && data.paidCash >= 0 && data.paidCash <= 100000000))
+        && (!('paidBank' in data) || (data.paidBank is number && data.paidBank >= 0 && data.paidBank <= 100000000))
+        && (!('paidScrap' in data) || (data.paidScrap is number && data.paidScrap >= 0 && data.paidScrap <= 100000000))
+        && data.notes is string && data.notes.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // Collection Match Blocks (Strict Per-Owner Isolation)
+    // =========================================================================
+
+    match /shops/{shopId} {
+      // Strictly private PII document: owner only, no cross-shop listing
+      allow get: if isVerifiedUser()
+        && isValidId(shopId)
+        && shopId == request.auth.uid;
+
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(shopId)
+        && shopId == request.auth.uid
+        && isValidShopProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(shopId)
+        && isValidShopProfile(incoming())
+        && shopId == request.auth.uid
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update Shop Settings & Profile
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'shopName', 'username', 'phone', 'mobileNumber', 'shopEmail',
+            'proprietorName', 'servedBy', 'address', 'currency',
+            'receiptFooter', 'defaultTehzabRatePerLiter', 'updatedAt'
+          ])
+        );
+
+      allow delete: if false;
+
+      // -----------------------------------------------------------------------
+      // Inventory Subcollection
+      // -----------------------------------------------------------------------
+      match /inventory/{itemId} {
+        allow get: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(itemId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+
+        allow list: if isVerifiedUser()
+          && shopId == request.auth.uid
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(itemId)
+          && isValidInventoryItem(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isShopOwner(shopId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(itemId)
+          && isValidInventoryItem(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action 1: Stock Adjustment (Sale deduction / Return restock / Quick restock)
+            incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'updatedAt']) ||
+            // Action 2: Full Item Edit
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'batteryName', 'brand', 'capacityAh', 'voltage', 'purchasePrice',
+              'sellingPrice', 'quantity', 'minStockAlert', 'warrantyDefault', 'notes', 'updatedAt'
+            ])
+          )
+          && isShopOwner(shopId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(itemId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Battery Sales Subcollection (with One-Time Terminal Warranty Lock)
+      // -----------------------------------------------------------------------
+      match /sales/{saleId} {
+        allow get: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(saleId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+
+        allow list: if isVerifiedUser()
+          && shopId == request.auth.uid
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(saleId)
+          && isValidBatterySale(incoming())
+          && (!('warrantyStatus' in incoming()) || incoming().warrantyStatus in ['active', 'none'])
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isShopOwner(shopId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(saleId)
+          && isValidBatterySale(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().receiptNo == existing().receiptNo
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action 1: Edit Battery Sale Bill (forbidden to alter locked warranty state)
+            (
+              (!('warrantyStatus' in existing()) || !(existing().warrantyStatus in ['claimed', 'voided']))
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'saleDate', 'customerName', 'mobileNumber', 'batteryName',
+                'capacityAh', 'quantity', 'warranty', 'warrantyCardNo', 'warrantyStatus',
+                'unitPrice', 'unitCost', 'discount', 'totalAmount', 'profit',
+                'paidCash', 'paidBank', 'paidScrap', 'notes', 'updatedAt'
+              ])
+              && (!('warrantyStatus' in incoming()) || incoming().warrantyStatus in ['active', 'none'])
+            ) ||
+            // Action 2: Claim or Remove Warranty (Strict One-Time Terminal Lock)
+            (
+              (!('warrantyStatus' in existing()) || !(existing().warrantyStatus in ['claimed', 'voided']))
+              && incoming().warrantyStatus in ['claimed', 'voided']
+              && isValidDateString(incoming().warrantyClaimedDate)
+              && isValidId(incoming().warrantyClaimId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'warrantyStatus', 'warrantyClaimedDate', 'warrantyClaimReason',
+                'warrantyReplacementSerial', 'warrantyClaimId', 'warrantyCardNo', 'updatedAt'
+              ])
+              && exists(/databases/$(database)/documents/shops/$(shopId)/warrantyClaims/$(incoming().warrantyClaimId))
+              && get(/databases/$(database)/documents/shops/$(shopId)/warrantyClaims/$(incoming().warrantyClaimId)).data.ownerId == request.auth.uid
+              && get(/databases/$(database)/documents/shops/$(shopId)/warrantyClaims/$(incoming().warrantyClaimId)).data.saleId == saleId
+            )
+          )
+          && isShopOwner(shopId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(saleId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Charging Tickets Subcollection (with Terminal State Locking)
+      // -----------------------------------------------------------------------
+      match /charging/{ticketId} {
+        allow get: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(ticketId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+
+        allow list: if isVerifiedUser()
+          && shopId == request.auth.uid
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(ticketId)
+          && isValidChargingTicket(incoming())
+          && incoming().status == 'charging'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isShopOwner(shopId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(ticketId)
+          && isValidChargingTicket(incoming())
+          && existing().ownerId == request.auth.uid
+          && existing().status != 'delivered'
+          && incoming().ownerId == existing().ownerId
+          && incoming().receiptNo == existing().receiptNo
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action 1: Mark Ready for Pickup
+            (
+              existing().status == 'charging'
+              && incoming().status == 'ready'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            ) ||
+            // Action 2: Deliver Battery to Customer (Terminal State)
+            (
+              incoming().status == 'delivered'
+              && incoming().paymentStatus == 'paid'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'deliveredDate', 'updatedAt'])
+            ) ||
+            // Action 3: Collect Payment or Update Notes while Active
+            (
+              incoming().status == existing().status
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'paymentStatus', 'amount', 'paidCash', 'paidBank', 'paidScrap', 'notes', 'updatedAt'
+              ])
+            )
+          )
+          && isShopOwner(shopId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(ticketId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Battery Returns Subcollection
+      // -----------------------------------------------------------------------
+      match /returns/{returnId} {
+        allow get: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(returnId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+
+        allow list: if isVerifiedUser()
+          && shopId == request.auth.uid
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(returnId)
+          && isValidBatteryReturn(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isShopOwner(shopId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(returnId)
+          && isValidBatteryReturn(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().receiptNo == existing().receiptNo
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Update Return Reason
+            incoming().diff(existing()).affectedKeys().hasOnly(['reason', 'updatedAt'])
+          )
+          && isShopOwner(shopId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(returnId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Tehzab (Battery Acid) Sales Subcollection
+      // -----------------------------------------------------------------------
+      match /tehzabSales/{tehzabId} {
+        allow get: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(tehzabId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+
+        allow list: if isVerifiedUser()
+          && shopId == request.auth.uid
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(tehzabId)
+          && isValidTehzabSale(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isShopOwner(shopId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(tehzabId)
+          && isValidTehzabSale(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().receiptNo == existing().receiptNo
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action 1: Update Notes
+            incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt'])
+            // Action 2: Edit Tehzab Sale (Name, Liter, Price, Notes)
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'customerName',
+              'litersLabel',
+              'litersNumeric',
+              'unitPrice',
+              'totalAmount',
+              'paidCash',
+              'paidBank',
+              'paidScrap',
+              'notes',
+              'updatedAt'
+            ])
+          )
+          && isShopOwner(shopId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(tehzabId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Battery Terminal Sales Subcollection (Fast Name + Price Counter Ledger)
+      // -----------------------------------------------------------------------
+      match /terminalSales/{terminalId} {
+        allow get: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(terminalId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+
+        allow list: if isVerifiedUser()
+          && shopId == request.auth.uid
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(terminalId)
+          && isValidTerminalSale(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isShopOwner(shopId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(terminalId)
+          && isValidTerminalSale(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Edit Terminal Name, Price, or Sale Date
+            incoming().diff(existing()).affectedKeys().hasOnly(['terminalName', 'price', 'saleDate', 'updatedAt'])
+          )
+          && isShopOwner(shopId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(terminalId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Daily Shop Expenses (Kharcha) Subcollection (Save-Only Ledger)
+      // -----------------------------------------------------------------------
+      match /expenses/{expenseId} {
+        allow get: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(expenseId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+
+        allow list: if isVerifiedUser()
+          && shopId == request.auth.uid
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(expenseId)
+          && isValidShopExpense(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isShopOwner(shopId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(expenseId)
+          && isValidShopExpense(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Edit Expense Date, Name, Amount, or Notes
+            incoming().diff(existing()).affectedKeys().hasOnly(['expenseDate', 'expenseName', 'amount', 'notes', 'updatedAt'])
+          )
+          && isShopOwner(shopId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(expenseId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Shop Barcode Catalog Subcollection (Reusable Product & Service Barcodes)
+      // -----------------------------------------------------------------------
+      match /barcodeItems/{barcodeId} {
+        allow get: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(barcodeId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+
+        allow list: if isVerifiedUser()
+          && shopId == request.auth.uid
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(barcodeId)
+          && isValidBarcodeItem(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isShopOwner(shopId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(barcodeId)
+          && isValidBarcodeItem(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Edit Shop Barcode Item Details
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'code', 'category', 'label', 'price', 'spec', 'litersNumeric',
+              'tehzabProductType', 'warranty', 'inventoryItemId', 'unitCost', 'updatedAt'
+            ])
+          )
+          && isShopOwner(shopId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(barcodeId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Unified Multi-Item Combined POS Bills Subcollection
+      // -----------------------------------------------------------------------
+      match /combinedBills/{billId} {
+        allow get: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(billId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+
+        allow list: if isVerifiedUser()
+          && shopId == request.auth.uid
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(billId)
+          && isValidCombinedBill(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isShopOwner(shopId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(billId)
+          && isValidCombinedBill(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().receiptNo == existing().receiptNo
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Update Payment Status, Split Amounts, or Notes on Combined Bill
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'paymentStatus', 'paidCash', 'paidBank', 'paidScrap', 'notes', 'updatedAt'
+            ])
+          )
+          && isShopOwner(shopId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(billId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Warranty Claims Subcollection (Immutable Anti-Fraud Claim Audit Log)
+      // -----------------------------------------------------------------------
+      match /warrantyClaims/{claimId} {
+        allow get: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(claimId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+
+        allow list: if isVerifiedUser()
+          && shopId == request.auth.uid
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(claimId)
+          && isValidWarrantyClaim(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isShopOwner(shopId)
+          && exists(/databases/$(database)/documents/shops/$(shopId)/sales/$(incoming().saleId))
+          && get(/databases/$(database)/documents/shops/$(shopId)/sales/$(incoming().saleId)).data.ownerId == request.auth.uid
+          && (
+            !('warrantyStatus' in get(/databases/$(database)/documents/shops/$(shopId)/sales/$(incoming().saleId)).data)
+            || !(get(/databases/$(database)/documents/shops/$(shopId)/sales/$(incoming().saleId)).data.warrantyStatus in ['claimed', 'voided'])
+          );
+
+        // Immutable audit trail: once a warranty is removed/claimed, the record cannot be tampered with
+        allow update: if false;
+
+        allow delete: if false;
+      }
+
+      // -----------------------------------------------------------------------
+      // Shop Activity Notification Log (Strict Append-Only — Cannot Be Edited/Deleted)
+      // -----------------------------------------------------------------------
+      match /activityLogs/{logId} {
+        allow get: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(logId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+
+        allow list: if isVerifiedUser()
+          && shopId == request.auth.uid
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(logId)
+          && isValidActivityLog(incoming())
+          && incoming().createdAt == request.time
+          && isShopOwner(shopId);
+
+        // Tamper-proof security audit log: notifications can NEVER be modified or deleted
+        allow update: if false;
+
+        allow delete: if false;
+      }
+    }
+
+    // =========================================================================
+    // Ephemeral Mobile-Camera-to-PC Wireless Scanner Pairing Sessions
+    // Zero PII stored; paired phone can ONLY push a scan event if it holds
+    // the exact 192-bit pairSecret from the PC's Pairing QR code while active.
+    // =========================================================================
+    match /remoteScanners/{sessionId} {
+      allow get: if isVerifiedUser()
+        && isValidId(sessionId)
+        && existing().ownerId == request.auth.uid
+        && isShopOwner(existing().ownerId);
+
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(sessionId)
+        && isValidRemoteScannerSession(incoming())
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isShopOwner(incoming().ownerId);
+
+      allow update: if isVerifiedUser()
+        && isValidId(sessionId)
+        && isValidRemoteScannerSession(incoming())
+        && existing().ownerId == request.auth.uid
+        && existing().status == 'active'
+        && incoming().ownerId == existing().ownerId
+        && incoming().pairSecret == existing().pairSecret
+        && incoming().shopName == existing().shopName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Close / Disconnect Mobile Scanner Session (Terminal State)
+          incoming().status == 'closed'
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        )
+        && isShopOwner(existing().ownerId);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(sessionId)
+        && existing().ownerId == request.auth.uid
+        && isShopOwner(existing().ownerId);
+
+      // Subcollection for real-time scan pushes from the paired phone camera
+      match /scans/{scanId} {
+        allow get: if isVerifiedUser()
+          && isValidId(sessionId)
+          && isValidId(scanId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(existing().ownerId);
+
+        allow list: if isVerifiedUser()
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(sessionId)
+          && isValidId(scanId)
+          && isValidRemoteScanEvent(incoming())
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/remoteScanners/$(sessionId))
+          && get(/databases/$(database)/documents/remoteScanners/$(sessionId)).data.status == 'active'
+          && get(/databases/$(database)/documents/remoteScanners/$(sessionId)).data.ownerId == incoming().ownerId
+          && get(/databases/$(database)/documents/remoteScanners/$(sessionId)).data.pairSecret == incoming().pairSecret
+          && request.time < get(/databases/$(database)/documents/remoteScanners/$(sessionId)).data.createdAt + duration.value(48, 'h');
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(sessionId)
+          && isValidId(scanId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(existing().ownerId);
+      }
+    }
+  }
+}

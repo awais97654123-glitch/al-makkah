@@ -1,0 +1,8 @@
+{
+  "name": "Al Makka Battery",
+  "description": "Complete POS and shop management system for Al Makka Battery — covering dashboard analytics, battery selling, inventory, charging receipts, returns, tehzab selling, and categorized billing history.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,343 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-body: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  body {
+    font-family: var(--font-body);
+    background-color: #F8FAFC;
+    color: #0F172A;
+    margin: 0;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono-num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  button,
+  a {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* Sleek, unobtrusive scrollbars on desktop */
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #CBD5E1;
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #94A3B8;
+  }
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@keyframes pageEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.page-enter {
+  animation: pageEnter 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-enter {
+    animation: none;
+  }
+}
+
+/* Mobile-first POS ergonomics: prevent horizontal wobble & iOS Safari input auto-zoom */
+@media screen and (max-width: 639px) {
+  html,
+  body {
+    overflow-x: clip;
+  }
+
+  input:not([type='checkbox']):not([type='radio']),
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}
+
+/* Off-screen exact-width thermal/A4 print portal on screen so ReceiptModal can accurately
+   measure real rendered receipt height (in mm) before printing without flashing on screen. */
+@media screen {
+  #thermal-print-portal {
+    position: fixed;
+    left: -10000px;
+    top: 0;
+    visibility: hidden;
+    pointer-events: none;
+    z-index: -1;
+    background: #ffffff;
+    color: #000000;
+    box-sizing: border-box;
+    contain: layout style;
+  }
+
+  #thermal-print-portal.thermal-58mm {
+    width: 58mm;
+    padding: 2mm 4.5mm 3.5mm 4.5mm;
+  }
+
+  #thermal-print-portal.thermal-80mm {
+    width: 80mm;
+    padding: 2.5mm 4mm 4mm 4mm;
+  }
+
+  #thermal-print-portal.thermal-large {
+    width: 185mm;
+    padding: 8mm 10mm;
+  }
+}
+
+/* Dedicated Continuous Roll Thermal (58mm / 80mm) & Classic A4 Print Styles.
+   The exact @page dimensions (58mm <H>mm, 80mm <H>mm, or A4 portrait) are dynamically injected
+   by ReceiptModal into <style id="al-makka-print-page-style"> based on real content height. */
+@media print {
+  @page {
+    margin: 0mm;
+  }
+
+  html,
+  body {
+    margin: 0 !important;
+    padding: 0 !important;
+    width: auto !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  /* Hide the entire interactive POS UI whenever a receipt portal is mounted */
+  body:has(#thermal-print-portal) #root {
+    display: none !important;
+  }
+
+  #thermal-print-portal {
+    display: block !important;
+    position: static !important;
+    left: auto !important;
+    top: auto !important;
+    visibility: visible !important;
+    pointer-events: auto !important;
+    z-index: auto !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    box-sizing: border-box !important;
+    break-after: auto !important;
+    page-break-after: auto !important;
+    text-rendering: geometricPrecision !important;
+    -webkit-font-smoothing: none !important;
+  }
+
+  /* 58mm Continuous Roll Thermal Printer (49mm printable head area centered in 58mm roll) */
+  #thermal-print-portal.thermal-58mm {
+    width: 58mm !important;
+    max-width: 58mm !important;
+    margin: 0 !important;
+    padding: 2mm 4.5mm 3.5mm 4.5mm !important;
+    border: none !important;
+  }
+
+  /* 80mm Continuous Roll Thermal Printer (72mm printable head area centered in 80mm roll) */
+  #thermal-print-portal.thermal-80mm {
+    width: 80mm !important;
+    max-width: 80mm !important;
+    margin: 0 !important;
+    padding: 2.5mm 4mm 4mm 4mm !important;
+    border: none !important;
+  }
+
+  /* Full A4 / Large Classic Commercial Invoice Layout (zero height clipping) */
+  #thermal-print-portal.thermal-large {
+    width: 100% !important;
+    max-width: 185mm !important;
+    margin: 0 auto !important;
+    padding: 8mm 10mm !important;
+    border: 2px solid #000000 !important;
+  }
+
+  #thermal-print-portal * {
+    color: #000000 !important;
+    border-color: #000000 !important;
+    box-shadow: none !important;
+  }
+
+  /* Keep only compact atomic receipt sections intact; never lock the whole document */
+  #thermal-print-portal .receipt-keep-together {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  #thermal-print-portal table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+  }
+
+  #thermal-print-portal tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  #thermal-print-portal thead tr:not(.receipt-dark-header) {
+    background: #ffffff !important;
+  }
+
+  #thermal-print-portal .receipt-dark-header,
+  #thermal-print-portal .receipt-dark-header th,
+  #thermal-print-portal .receipt-dark-header td,
+  #thermal-print-portal .receipt-dark-header * {
+    background: #000000 !important;
+    background-color: #000000 !important;
+    color: #ffffff !important;
+    border-color: #000000 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  #thermal-print-portal .receipt-total-band {
+    background: #ffffff !important;
+  }
+
+  #thermal-print-portal svg {
+    display: block !important;
+    shape-rendering: crispEdges !important;
+  }
+
+  #thermal-print-portal svg.brand-logo-svg {
+    shape-rendering: geometricPrecision !important;
+  }
+
+  /* Dedicated Shop Barcode Sticker Sheet Print Portal (A4 grid of printable shop labels) */
+  body:has(#barcode-sheet-print-portal) #root {
+    display: none !important;
+  }
+
+  #barcode-sheet-print-portal {
+    display: block !important;
+    position: static !important;
+    left: auto !important;
+    top: auto !important;
+    visibility: visible !important;
+    width: 100% !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    padding: 6mm !important;
+    box-sizing: border-box !important;
+  }
+
+  #barcode-sheet-print-portal * {
+    color: #000000 !important;
+    box-shadow: none !important;
+  }
+
+  #barcode-sheet-print-portal .barcode-sticker-card {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  #barcode-sheet-print-portal svg {
+    display: block !important;
+    shape-rendering: crispEdges !important;
+  }
+
+  /* Dedicated Complete History & Profit Statement Print Portal (A4 multi-page ledger) */
+  body:has(#history-statement-print-portal) #root {
+    display: none !important;
+  }
+
+  #history-statement-print-portal {
+    display: block !important;
+    position: static !important;
+    left: auto !important;
+    top: auto !important;
+    visibility: visible !important;
+    width: 100% !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    padding: 0 !important;
+    box-sizing: border-box !important;
+  }
+
+  #history-statement-print-portal * {
+    color: #000000 !important;
+    box-shadow: none !important;
+  }
+
+  #history-statement-print-portal table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+  }
+
+  #history-statement-print-portal thead {
+    display: table-header-group !important;
+  }
+
+  #history-statement-print-portal tr,
+  #history-statement-print-portal .statement-keep-together {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+}
+
+@media screen {
+  #barcode-sheet-print-portal,
+  #history-statement-print-portal {
+    position: fixed;
+    left: -10000px;
+    top: 0;
+    visibility: hidden;
+    pointer-events: none;
+    z-index: -1;
+  }
+}
