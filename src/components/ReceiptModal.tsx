@@ -12,7 +12,6 @@ import {
   ShieldAlert,
   AlertTriangle,
   MessageCircle,
-  Copy,
   Check,
   Image as ImageIcon,
   Share2,
@@ -25,7 +24,6 @@ import { formatDateDisplay, getTerminalReceiptNo } from '../utils/validation';
 import { evaluateBatteryWarranty } from '../utils/warranty';
 import {
   buildPublicBillPayload,
-  buildWhatsAppBillMessage,
   buildWhatsAppShareUrl,
   buildWhatsAppWebUrl,
   encodeBillToUrl,
@@ -50,7 +48,16 @@ import {
 type PrintPaperSize = '58mm' | '80mm' | '88mm' | 'large';
 
 const PRINT_SIZE_STORAGE_KEY = 'al_makka_print_paper_size';
+const WHATSAPP_TARGET_STORAGE_KEY = 'al_makka_whatsapp_target';
 export const INSTANT_PRINT_STORAGE_KEY = 'al_makka_instant_print_on_save';
+
+function getSavedWhatsAppTarget(): 'web' | 'app' {
+  try {
+    return localStorage.getItem(WHATSAPP_TARGET_STORAGE_KEY) === 'app' ? 'app' : 'web';
+  } catch {
+    return 'web';
+  }
+}
 const DYNAMIC_PAGE_STYLE_ID = 'al-makka-print-page-style';
 const PX_TO_MM = 25.4 / 96;
 
@@ -798,8 +805,9 @@ export function ReceiptModal() {
   const [pendingPngExport, setPendingPngExport] = useState(false);
   const [whatsappOpen, setWhatsappOpen] = useState(false);
   const [whatsappPhone, setWhatsappPhone] = useState('');
-  const [whatsappText, setWhatsappText] = useState('');
-  const [copiedWaText, setCopiedWaText] = useState(false);
+  const [whatsappTarget, setWhatsappTarget] = useState<'web' | 'app'>(getSavedWhatsAppTarget);
+  const [waPreviewDataUrl, setWaPreviewDataUrl] = useState('');
+  const [waImageCopied, setWaImageCopied] = useState(false);
   const [waImageBusy, setWaImageBusy] = useState(false);
   const [chargingPaymentChoices, setChargingPaymentChoices] = useState<
     Record<string, 'paid' | 'pending'>
@@ -814,6 +822,15 @@ export function ReceiptModal() {
     setPaperSize(size);
     try {
       localStorage.setItem(PRINT_SIZE_STORAGE_KEY, size);
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  const handleSelectWhatsAppTarget = (target: 'web' | 'app') => {
+    setWhatsappTarget(target);
+    try {
+      localStorage.setItem(WHATSAPP_TARGET_STORAGE_KEY, target);
     } catch {
       // Ignore storage errors
     }
@@ -860,11 +877,6 @@ export function ReceiptModal() {
     return encodeBillToUrl(liveReceipt, shopProfile);
   }, [liveReceipt, shopProfile]);
 
-  const defaultWhatsAppMessage = useMemo(() => {
-    if (!liveReceipt || !shopProfile) return '';
-    return buildWhatsAppBillMessage(liveReceipt, shopProfile, qrUrl);
-  }, [liveReceipt, shopProfile, qrUrl]);
-
   const receiptIdentityKey = liveReceipt
     ? `${liveReceipt.kind}:${liveReceipt.data.id}`
     : '';
@@ -874,28 +886,39 @@ export function ReceiptModal() {
     const customerPhone =
       'mobileNumber' in liveReceipt.data ? liveReceipt.data.mobileNumber || '' : '';
     setWhatsappPhone(customerPhone);
-    setWhatsappText(defaultWhatsAppMessage);
     setWhatsappOpen(receiptInitialTab === 'whatsapp');
-    setCopiedWaText(false);
+    setWaImageCopied(false);
+    setWaPreviewDataUrl('');
     if (receiptInitialTab === 'whatsapp') {
       clearReceiptInitialTab();
     }
-  }, [receiptIdentityKey, receiptInitialTab, defaultWhatsAppMessage, clearReceiptInitialTab, liveReceipt, shopProfile]);
+  }, [receiptIdentityKey, receiptInitialTab, clearReceiptInitialTab, liveReceipt, shopProfile]);
+
+  useEffect(() => {
+    if (!whatsappOpen || !liveReceipt || !shopProfile) return;
+    const raf = requestAnimationFrame(() => {
+      const payload = buildPublicBillPayload(liveReceipt, shopProfile);
+      const qrCanvas = hiddenQrCanvasRef.current?.querySelector('canvas') || null;
+      const preview = renderBillToPngDataUrl(payload, qrCanvas);
+      if (preview) setWaPreviewDataUrl(preview);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [whatsappOpen, liveReceipt, shopProfile]);
 
   const normalizedWaPhone = useMemo(
     () => normalizeWhatsAppPhone(whatsappPhone),
     [whatsappPhone]
   );
 
-  const effectiveWaText = whatsappText || defaultWhatsAppMessage;
   const whatsappWebUrl = useMemo(
-    () => buildWhatsAppWebUrl(whatsappPhone, effectiveWaText),
-    [whatsappPhone, effectiveWaText]
+    () => buildWhatsAppWebUrl(whatsappPhone),
+    [whatsappPhone]
   );
   const whatsappAppUrl = useMemo(
-    () => buildWhatsAppShareUrl(whatsappPhone, effectiveWaText),
-    [whatsappPhone, effectiveWaText]
+    () => buildWhatsAppShareUrl(whatsappPhone),
+    [whatsappPhone]
   );
+  const activeWhatsAppChatUrl = whatsappTarget === 'app' ? whatsappAppUrl : whatsappWebUrl;
 
   /**
    * Synchronize @page print dimensions synchronously from the exact measured height of the
@@ -1056,24 +1079,38 @@ export function ReceiptModal() {
     [liveReceipt, normalizedWaPhone, logActivity]
   );
 
-  const handleCopyWhatsAppText = async () => {
-    try {
-      await navigator.clipboard.writeText(effectiveWaText);
-      setCopiedWaText(true);
-      notify('success', 'WhatsApp bill text copied.');
-      window.setTimeout(() => setCopiedWaText(false), 2000);
-    } catch {
-      notify('error', 'Could not copy bill text.');
-    }
-  };
+  const openWhatsAppChatTarget = useCallback(
+    (url: string) => {
+      if (whatsappTarget === 'app') {
+        window.location.href = url;
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    },
+    [whatsappTarget]
+  );
 
-  const handleCopyImageAndOpenWhatsApp = async () => {
+  const triggerPngFileDownload = useCallback(
+    (dataUrl: string, receiptNo: string, shopName?: string) => {
+      const link = document.createElement('a');
+      link.href = dataUrl;
+      link.download = `${(shopName || 'Al-Makka-Battery').replace(/[^a-z0-9]+/gi, '-')}-${receiptNo}.png`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    },
+    []
+  );
+
+  const handleSendImageOnWhatsApp = async () => {
     if (!liveReceipt || !shopProfile || waImageBusy) return;
     setWaImageBusy(true);
     try {
       const payload = buildPublicBillPayload(liveReceipt, shopProfile);
       const qrCanvas = hiddenQrCanvasRef.current?.querySelector('canvas') || null;
+      const rNo = getReceiptNumber(liveReceipt);
       const blob = await renderBillToPngBlob(payload, qrCanvas);
+
       if (
         blob &&
         typeof ClipboardItem !== 'undefined' &&
@@ -1081,20 +1118,44 @@ export function ReceiptModal() {
         typeof navigator.clipboard.write === 'function'
       ) {
         await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-        notify('success', 'Bill image copied! Press Ctrl+V in WhatsApp chat to paste & send.');
+        setWaImageCopied(true);
+        window.setTimeout(() => setWaImageCopied(false), 4000);
+        notify(
+          'success',
+          'Bill image (with QR) copied! Paste (Ctrl+V) in the WhatsApp chat and press Enter.'
+        );
       } else {
-        setPendingPngExport(true);
-        notify('info', 'Bill PNG downloaded — attach it in WhatsApp chat.');
+        const pngUrl = renderBillToPngDataUrl(payload, qrCanvas);
+        if (pngUrl) triggerPngFileDownload(pngUrl, rNo, shopProfile.shopName);
+        notify('info', 'Bill PNG image downloaded — attach it in the WhatsApp chat.');
       }
-      logWhatsAppSend('WhatsApp Image');
-      window.open(whatsappWebUrl, '_blank', 'noopener,noreferrer');
+
+      logWhatsAppSend(whatsappTarget === 'app' ? 'WhatsApp App (Image)' : 'WhatsApp Web (Image)');
+      openWhatsAppChatTarget(activeWhatsAppChatUrl);
     } catch {
-      setPendingPngExport(true);
-      notify('info', 'Bill PNG downloaded — attach it in WhatsApp chat.');
-      window.open(whatsappWebUrl, '_blank', 'noopener,noreferrer');
+      const payload = buildPublicBillPayload(liveReceipt, shopProfile);
+      const qrCanvas = hiddenQrCanvasRef.current?.querySelector('canvas') || null;
+      const pngUrl = renderBillToPngDataUrl(payload, qrCanvas);
+      if (pngUrl) triggerPngFileDownload(pngUrl, getReceiptNumber(liveReceipt), shopProfile.shopName);
+      notify('info', 'Bill PNG image downloaded — attach it in the WhatsApp chat.');
+      logWhatsAppSend(whatsappTarget === 'app' ? 'WhatsApp App (PNG)' : 'WhatsApp Web (PNG)');
+      openWhatsAppChatTarget(activeWhatsAppChatUrl);
     } finally {
       setWaImageBusy(false);
     }
+  };
+
+  const handleDownloadAndOpenWhatsApp = () => {
+    if (!liveReceipt || !shopProfile) return;
+    const payload = buildPublicBillPayload(liveReceipt, shopProfile);
+    const qrCanvas = hiddenQrCanvasRef.current?.querySelector('canvas') || null;
+    const pngUrl = renderBillToPngDataUrl(payload, qrCanvas);
+    if (pngUrl) {
+      triggerPngFileDownload(pngUrl, getReceiptNumber(liveReceipt), shopProfile.shopName);
+      notify('success', 'Bill PNG downloaded — drag or attach the image in WhatsApp.');
+    }
+    logWhatsAppSend('WhatsApp PNG Download');
+    openWhatsAppChatTarget(activeWhatsAppChatUrl);
   };
 
   const handleNativeShareBillImage = async () => {
@@ -1117,22 +1178,13 @@ export function ReceiptModal() {
         if (!navWithCanShare.canShare || navWithCanShare.canShare({ files: [file] })) {
           await navigator.share({
             title: `${resolveReceiptShopName(shopProfile.shopName)} — Bill ${rNo}`,
-            text: effectiveWaText,
             files: [file],
           });
-          logWhatsAppSend('System Share');
+          logWhatsAppSend('Direct Image Share');
           return;
         }
       }
-      if (typeof navigator.share === 'function') {
-        await navigator.share({
-          title: `${resolveReceiptShopName(shopProfile.shopName)} — Bill ${rNo}`,
-          text: effectiveWaText,
-        });
-        logWhatsAppSend('System Share');
-        return;
-      }
-      await handleCopyWhatsAppText();
+      await handleSendImageOnWhatsApp();
     } catch {
       // User cancelled share sheet
     } finally {
@@ -1388,123 +1440,146 @@ export function ReceiptModal() {
             </div>
           </div>
 
-          {/* Interactive WhatsApp Bill Sender Panel */}
+          {/* Interactive Image-Only WhatsApp Bill Sender Panel */}
           {whatsappOpen && (
-            <div className="px-3 sm:px-4 py-3 bg-emerald-50/90 border-b border-emerald-200 space-y-2.5">
+            <div className="px-3 sm:px-4 py-3 bg-emerald-50/90 border-b border-emerald-200 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <span className="w-7 h-7 rounded-lg bg-emerald-700 text-white flex items-center justify-center shrink-0">
-                    <MessageCircle className="w-4 h-4" />
+                    <ImageIcon className="w-4 h-4" />
                   </span>
                   <div>
                     <p className="text-xs font-extrabold text-emerald-950">
-                      Send Bill on WhatsApp
+                      Send Bill Image (with QR Code) on WhatsApp
                     </p>
                     <p className="text-[11px] text-emerald-800">
                       {normalizedWaPhone
-                        ? `Recipient: +${normalizedWaPhone}`
-                        : 'Enter customer WhatsApp number (or leave blank to select chat in WhatsApp)'}
+                        ? `Chat: +${normalizedWaPhone} · No text bill, sends crisp PNG image`
+                        : 'Enter customer WhatsApp number (or leave blank to pick contact)'}
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setWhatsappOpen(false)}
-                  className="text-[11px] font-semibold text-emerald-800 hover:text-emerald-950 px-2 py-1 rounded hover:bg-emerald-100 cursor-pointer"
-                >
-                  Hide
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                <div className="sm:col-span-5">
-                  <label className="block text-[10px] font-bold uppercase tracking-wider text-emerald-900 mb-1">
-                    Customer WhatsApp No.
-                  </label>
-                  <div className="relative">
-                    <Smartphone className="w-3.5 h-3.5 text-emerald-700 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="tel"
-                      value={whatsappPhone}
-                      onChange={(e) => setWhatsappPhone(e.target.value)}
-                      placeholder="0300-1234567"
-                      className="w-full h-9 pl-8 pr-2.5 text-xs font-mono-num font-semibold text-slate-900 bg-white border border-emerald-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600/25"
-                    />
+                <div className="flex items-center gap-1.5">
+                  <div
+                    className="inline-flex items-center p-0.5 bg-emerald-100 border border-emerald-200 rounded-md text-[11px]"
+                    role="group"
+                    aria-label="WhatsApp target"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleSelectWhatsAppTarget('web')}
+                      className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                        whatsappTarget === 'web'
+                          ? 'bg-white text-emerald-900 shadow-xs'
+                          : 'text-emerald-800'
+                      }`}
+                    >
+                      WhatsApp Web
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectWhatsAppTarget('app')}
+                      className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                        whatsappTarget === 'app'
+                          ? 'bg-white text-emerald-900 shadow-xs'
+                          : 'text-emerald-800'
+                      }`}
+                    >
+                      Desktop App
+                    </button>
                   </div>
-                </div>
-
-                <div className="sm:col-span-7">
-                  <label className="block text-[10px] font-bold uppercase tracking-wider text-emerald-900 mb-1">
-                    WhatsApp Bill Message (Editable)
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={whatsappText}
-                    onChange={(e) => setWhatsappText(e.target.value)}
-                    className="w-full p-2 text-[11px] font-mono-num text-slate-800 bg-white border border-emerald-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600/25 resize-y"
-                  />
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                <a
-                  href={whatsappWebUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={() => {
-                    logWhatsAppSend('WhatsApp Web');
-                    notify('success', 'Opening WhatsApp Web with bill details.');
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors"
-                >
-                  <MessageCircle className="w-3.5 h-3.5" />
-                  Send via WhatsApp Web
-                </a>
-
-                <a
-                  href={whatsappAppUrl}
-                  onClick={() => logWhatsAppSend('WhatsApp App')}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-emerald-900 bg-white border border-emerald-300 hover:bg-emerald-100 rounded-lg transition-colors"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  Open WhatsApp App
-                </a>
-
-                <button
-                  type="button"
-                  disabled={waImageBusy}
-                  onClick={() => void handleCopyImageAndOpenWhatsApp()}
-                  title="Copy PNG receipt image to clipboard so you can paste (Ctrl+V) in WhatsApp"
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-blue-800 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg transition-colors cursor-pointer disabled:opacity-60"
-                >
-                  <ImageIcon className="w-3.5 h-3.5" />
-                  Copy Image &amp; Open WhatsApp
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => void handleCopyWhatsAppText()}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
-                >
-                  {copiedWaText ? (
-                    <Check className="w-3.5 h-3.5 text-emerald-600" />
-                  ) : (
-                    <Copy className="w-3.5 h-3.5" />
-                  )}
-                  {copiedWaText ? 'Copied' : 'Copy Text'}
-                </button>
-
-                {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
                   <button
                     type="button"
-                    disabled={waImageBusy}
-                    onClick={() => void handleNativeShareBillImage()}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                    onClick={() => setWhatsappOpen(false)}
+                    className="text-[11px] font-semibold text-emerald-800 hover:text-emerald-950 px-2 py-1 rounded hover:bg-emerald-100 cursor-pointer"
                   >
-                    <Share2 className="w-3.5 h-3.5" />
-                    Share PNG
+                    Hide
                   </button>
-                )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
+                <div className="sm:col-span-4 flex justify-center">
+                  {waPreviewDataUrl ? (
+                    <div className="bg-white border border-emerald-200 rounded-lg p-1.5 shadow-xs max-h-36 overflow-hidden">
+                      <img
+                        src={waPreviewDataUrl}
+                        alt={`Bill ${liveReceiptNo} PNG Preview`}
+                        className="h-32 w-auto object-contain mx-auto block"
+                      />
+                    </div>
+                  ) : (
+                    <div className="w-28 h-32 rounded-lg border border-dashed border-emerald-300 bg-white flex items-center justify-center text-[11px] text-emerald-700 text-center px-2">
+                      Preparing PNG Image...
+                    </div>
+                  )}
+                </div>
+
+                <div className="sm:col-span-8 space-y-2.5">
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase tracking-wider text-emerald-900 mb-1">
+                      Customer WhatsApp No.
+                    </label>
+                    <div className="relative">
+                      <Smartphone className="w-3.5 h-3.5 text-emerald-700 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="tel"
+                        value={whatsappPhone}
+                        onChange={(e) => setWhatsappPhone(e.target.value)}
+                        placeholder="0300-1234567"
+                        className="w-full h-9 pl-8 pr-2.5 text-xs font-mono-num font-semibold text-slate-900 bg-white border border-emerald-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600/25"
+                      />
+                    </div>
+                  </div>
+
+                  <p className="text-[11px] text-emerald-900 leading-snug bg-white/80 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                    Click below to copy the <strong>Bill PNG Image (with QR)</strong> and open the
+                    customer&apos;s WhatsApp chat — then just press{' '}
+                    <kbd className="px-1 py-0.5 bg-emerald-100 rounded font-mono-num font-bold">
+                      Ctrl+V
+                    </kbd>{' '}
+                    &amp; Send!
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={waImageBusy}
+                      onClick={() => void handleSendImageOnWhatsApp()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      {waImageCopied ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : (
+                        <MessageCircle className="w-3.5 h-3.5" />
+                      )}
+                      {waImageCopied
+                        ? 'Image Copied — Paste in Chat!'
+                        : 'Send Bill Image on WhatsApp'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleDownloadAndOpenWhatsApp}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-emerald-900 bg-white border border-emerald-300 hover:bg-emerald-100 rounded-lg transition-colors cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download PNG &amp; Open Chat
+                    </button>
+
+                    {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                      <button
+                        type="button"
+                        disabled={waImageBusy}
+                        onClick={() => void handleNativeShareBillImage()}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-blue-800 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                        Share Image
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
             </div>
           )}

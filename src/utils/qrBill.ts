@@ -430,18 +430,26 @@ export function normalizeWhatsAppPhone(phone: string): string {
   return digits.length >= 8 && digits.length <= 15 ? digits : '';
 }
 
-export function buildWhatsAppShareUrl(phone: string, message: string): string {
+export function buildWhatsAppShareUrl(phone: string, message = ''): string {
   const recipient = normalizeWhatsAppPhone(phone);
-  const recipientQuery = recipient ? `phone=${recipient}&` : '';
-  return `whatsapp://send?${recipientQuery}text=${encodeURIComponent(message)}`;
+  const params = new URLSearchParams();
+  if (recipient) params.set('phone', recipient);
+  if (message.trim()) params.set('text', message);
+  const qs = params.toString();
+  return qs ? `whatsapp://send?${qs}` : 'whatsapp://send';
 }
 
-export function buildWhatsAppWebUrl(phone: string, message: string): string {
+export function buildWhatsAppWebUrl(phone: string, message = ''): string {
   const recipient = normalizeWhatsAppPhone(phone);
+  const cleanMsg = message.trim();
   if (recipient) {
-    return `https://wa.me/${recipient}?text=${encodeURIComponent(message)}`;
+    return cleanMsg
+      ? `https://wa.me/${recipient}?text=${encodeURIComponent(cleanMsg)}`
+      : `https://wa.me/${recipient}`;
   }
-  return `https://api.whatsapp.com/send?text=${encodeURIComponent(message)}`;
+  return cleanMsg
+    ? `https://api.whatsapp.com/send?text=${encodeURIComponent(cleanMsg)}`
+    : 'https://web.whatsapp.com/';
 }
 
 export function buildWhatsAppBillMessage(

@@ -11,7 +11,7 @@ import { QRCodeCanvas } from 'qrcode.react';
 import type { PublicBillPayload } from '../utils/qrBill';
 import {
   buildWhatsAppWebUrl,
-  isLocalBillUrl,
+  renderBillToPngBlob,
   renderBillToPngDataUrl,
 } from '../utils/qrBill';
 
@@ -46,6 +46,44 @@ export function PublicBillViewer({ payload, onExitToApp }: PublicBillViewerProps
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+  };
+
+  const handleWhatsAppImage = async () => {
+    try {
+      const qrCanvas = qrHostRef.current?.querySelector('canvas') || null;
+      const blob = await renderBillToPngBlob(payload, qrCanvas);
+      if (blob && typeof File !== 'undefined' && typeof navigator.share === 'function') {
+        const file = new File(
+          [blob],
+          `${payload.s.replace(/[^a-z0-9]+/gi, '-')}-${payload.no}.png`,
+          { type: 'image/png' }
+        );
+        const navWithCanShare = navigator as Navigator & {
+          canShare?: (data: ShareData) => boolean;
+        };
+        if (!navWithCanShare.canShare || navWithCanShare.canShare({ files: [file] })) {
+          await navigator.share({
+            title: `${payload.s} — Bill ${payload.no}`,
+            files: [file],
+          });
+          return;
+        }
+      }
+      if (
+        blob &&
+        typeof ClipboardItem !== 'undefined' &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.write === 'function'
+      ) {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      } else {
+        handleDownloadImage();
+      }
+      window.open(buildWhatsAppWebUrl(payload.m || ''), '_blank', 'noopener,noreferrer');
+    } catch {
+      handleDownloadImage();
+      window.open(buildWhatsAppWebUrl(payload.m || ''), '_blank', 'noopener,noreferrer');
+    }
   };
 
   const handleShare = async () => {
@@ -93,23 +131,16 @@ export function PublicBillViewer({ payload, onExitToApp }: PublicBillViewerProps
           </div>
 
           <div className="flex items-center gap-2">
-            <a
-              href={buildWhatsAppWebUrl(
-                payload.m || '',
-                `*${payload.s}*\nBill: ${payload.no}\nCustomer: ${payload.cn}\nTotal: ${payload.c || 'Rs.'} ${payload.tot}\n${
-                  isLocalBillUrl(currentUrl)
-                    ? `Open this bill in the shop POS using receipt number ${payload.no}.`
-                    : currentUrl
-                }`
-              )}
-              target="_blank"
-              rel="noopener noreferrer"
-              title="Send bill via WhatsApp"
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors"
+            <button
+              type="button"
+              onClick={() => void handleWhatsAppImage()}
+              disabled={!billImgUrl}
+              title="Send Bill PNG Image (with QR) on WhatsApp"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors disabled:opacity-50 cursor-pointer"
             >
               <MessageCircle className="w-3.5 h-3.5" />
-              WhatsApp
-            </a>
+              WhatsApp Image
+            </button>
 
             <button
               type="button"
