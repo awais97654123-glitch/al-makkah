@@ -25,6 +25,11 @@ import { evaluateBatteryWarranty } from '../utils/warranty';
 import { BARCODE_CATEGORY_META } from '../utils/barcode128';
 import { resolveSaleFinancials } from '../utils/profit';
 import {
+  getChargingHandoverSummary,
+  isChargingTicketDelivered,
+  resolveChargingBatteries,
+} from '../utils/charging';
+import {
   HistoryStatementPrintPortal,
   type HistoryFinancialSummary,
 } from '../components/HistoryStatementPrintPortal';
@@ -57,7 +62,6 @@ export const HistoryPage = React.memo(function HistoryPage() {
     chargingTickets,
     combinedBills,
     setActiveReceipt,
-    deliverChargingTicket,
     deliverCombinedBillCharging,
     deleteBatterySale,
     deleteTehzabSale,
@@ -209,7 +213,11 @@ export const HistoryPage = React.memo(function HistoryPage() {
           c.receiptNo.toLowerCase().includes(q) ||
           c.customerName.toLowerCase().includes(q) ||
           c.mobileNumber.toLowerCase().includes(q) ||
-          c.batteryName.toLowerCase().includes(q)
+          resolveChargingBatteries(c).some((battery) =>
+            `${battery.batteryName} ${battery.voltage} ${battery.serialNumber}`
+              .toLowerCase()
+              .includes(q)
+          )
         );
       }),
     [chargingTickets, q, matchesDate]
@@ -218,8 +226,8 @@ export const HistoryPage = React.memo(function HistoryPage() {
   const chargingCounts = useMemo(
     () => ({
       all: chargingSearchBase.length,
-      notReceived: chargingSearchBase.filter((c) => c.status !== 'delivered').length,
-      received: chargingSearchBase.filter((c) => c.status === 'delivered').length,
+      notReceived: chargingSearchBase.filter((c) => !isChargingTicketDelivered(c)).length,
+      received: chargingSearchBase.filter((c) => isChargingTicketDelivered(c)).length,
     }),
     [chargingSearchBase]
   );
@@ -227,8 +235,8 @@ export const HistoryPage = React.memo(function HistoryPage() {
   const filteredCharging = useMemo(
     () =>
       chargingSearchBase.filter((c) => {
-        if (chargingStatusFilter === 'received') return c.status === 'delivered';
-        if (chargingStatusFilter === 'not_received') return c.status !== 'delivered';
+        if (chargingStatusFilter === 'received') return isChargingTicketDelivered(c);
+        if (chargingStatusFilter === 'not_received') return !isChargingTicketDelivered(c);
         return true;
       }),
     [chargingSearchBase, chargingStatusFilter]
@@ -1062,7 +1070,9 @@ export const HistoryPage = React.memo(function HistoryPage() {
                           )
                       )
                       .filter((t): t is NonNullable<typeof t> => Boolean(t));
-                    const hasPendingChg = linkedChgTickets.some((t) => t.status !== 'delivered');
+                    const hasPendingChg = linkedChgTickets.some(
+                      (t) => !isChargingTicketDelivered(t)
+                    );
                     const allChgReceived = linkedChgTickets.length > 0 && !hasPendingChg;
                     const chgDeliveredDate = allChgReceived
                       ? linkedChgTickets
@@ -1484,7 +1494,8 @@ export const HistoryPage = React.memo(function HistoryPage() {
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm">
                   {visibleCharging.map((chg) => {
-                    const isReceived = chg.status === 'delivered';
+                    const handover = getChargingHandoverSummary(chg);
+                    const isReceived = handover.isComplete;
                     return (
                       <tr
                         key={chg.id}
@@ -1516,8 +1527,14 @@ export const HistoryPage = React.memo(function HistoryPage() {
                           )}
                         </td>
                         <td className="py-3.5 px-4 text-xs text-slate-700">
-                          <span className="font-semibold text-slate-900">{chg.batteryName}</span> ·{' '}
-                          <span className="font-mono-num">{chg.voltage}</span>
+                          {resolveChargingBatteries(chg).map((battery) => (
+                            <span key={battery.id} className="block">
+                              <span className="font-semibold text-slate-900">
+                                {battery.batteryName}
+                              </span>{' '}
+                              <span className="font-mono-num">{battery.voltage}</span>
+                            </span>
+                          ))}
                         </td>
                         <td className="py-3.5 px-4 text-xs whitespace-nowrap">
                           {isReceived ? (
@@ -1528,6 +1545,17 @@ export const HistoryPage = React.memo(function HistoryPage() {
                               </span>
                               {chg.deliveredDate && (
                                 <p className="text-[10px] font-mono-num font-semibold text-emerald-800">
+                                  {formatDateDisplay(chg.deliveredDate)}
+                                </p>
+                              )}
+                            </div>
+                          ) : handover.receivedCount > 0 ? (
+                            <div className="space-y-0.5">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 border border-amber-400 text-amber-800 bg-amber-50 text-[10px] font-extrabold uppercase tracking-wider rounded">
+                                PARTIAL · {handover.receivedCount}/{handover.totalCount}
+                              </span>
+                              {chg.deliveredDate && (
+                                <p className="text-[10px] font-mono-num font-semibold text-amber-800">
                                   {formatDateDisplay(chg.deliveredDate)}
                                 </p>
                               )}
@@ -1553,8 +1581,8 @@ export const HistoryPage = React.memo(function HistoryPage() {
                             {!isReceived && confirmDeleteId !== chg.id && (
                               <button
                                 type="button"
-                                onClick={() => void deliverChargingTicket(chg.id)}
-                                title="Mark Battery Received"
+                                onClick={() => setActiveReceipt({ kind: 'charging', data: chg }, false)}
+                                title="Open battery handover options"
                                 className="inline-flex items-center gap-1 px-2 py-1 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md cursor-pointer"
                               >
                                 <CheckCircle2 className="w-3.5 h-3.5" />

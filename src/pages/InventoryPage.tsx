@@ -346,8 +346,6 @@ export const InventoryPage = React.memo(function InventoryPage() {
         await addInventoryItem(payload);
       }
       closeEntryPanel();
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Could not save inventory item.');
     } finally {
       setSubmitting(false);
     }

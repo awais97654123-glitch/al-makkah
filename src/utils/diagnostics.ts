@@ -6,6 +6,7 @@ import type {
   ShopProfile,
   TehzabSale,
 } from '../types/pos';
+import { getChargingTicketPaymentStatus, isChargingTicketDelivered } from './charging';
 
 export interface DiagnosticIncident {
   id: string;
@@ -201,7 +202,7 @@ export function runDataIntegrityAudit(params: {
 
   // 4. Charging Handover Integrity Check
   const badDelivered = chargingTickets.filter(
-    (t) => t.status === 'delivered' && t.paymentStatus !== 'paid'
+    (t) => isChargingTicketDelivered(t) && getChargingTicketPaymentStatus(t) !== 'paid'
   );
   checks.push({
     id: 'charging-integrity',
@@ -268,3 +269,4 @@ export function buildDiagnosticReportJson(params: {
   };
   return JSON.stringify(report, null, 2);
 }
+

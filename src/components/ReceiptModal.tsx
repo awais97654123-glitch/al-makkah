@@ -11,36 +11,52 @@ import {
   Zap,
   ShieldAlert,
   AlertTriangle,
+  MessageCircle,
 } from 'lucide-react';
 import { QRCodeCanvas, QRCodeSVG } from 'qrcode.react';
 import { useShop } from '../context/ShopContext';
 import type { ReceiptData, ShopProfile } from '../types/pos';
-import { formatDateDisplay } from '../utils/validation';
+import { formatDateDisplay, getTerminalReceiptNo } from '../utils/validation';
 import { evaluateBatteryWarranty } from '../utils/warranty';
 import {
   buildPublicBillPayload,
+  buildWhatsAppShareUrl,
   encodeBillToUrl,
   formatCompactWarranty,
   formatReceiptNumber,
   formatReceiptTimestamp,
+  isLocalBillUrl,
   renderBillToPngDataUrl,
   resolveReceiptConditions,
   resolveReceiptServedBy,
   resolveReceiptShopName,
 } from '../utils/qrBill';
 import { ShopBrandLogo } from './ShopBrandLogo';
+import {
+  getChargingHandoverSummary,
+  getChargingTicketPaymentStatus,
+  isChargingTicketDelivered,
+  resolveChargingBatteries,
+} from '../utils/charging';
 
-type PrintPaperSize = '58mm' | '80mm' | 'large';
+type PrintPaperSize = '58mm' | '80mm' | '88mm' | 'large';
 
 const PRINT_SIZE_STORAGE_KEY = 'al_makka_print_paper_size';
 export const INSTANT_PRINT_STORAGE_KEY = 'al_makka_instant_print_on_save';
 const DYNAMIC_PAGE_STYLE_ID = 'al-makka-print-page-style';
 const PX_TO_MM = 25.4 / 96;
 
+function getReceiptNumber(receipt: ReceiptData): string {
+  if (receipt.kind === 'terminal') {
+    return receipt.data.receiptNo || getTerminalReceiptNo(receipt.data);
+  }
+  return receipt.data.receiptNo;
+}
+
 function getSavedPaperSize(): PrintPaperSize {
   try {
     const saved = localStorage.getItem(PRINT_SIZE_STORAGE_KEY);
-    if (saved === '58mm' || saved === '80mm' || saved === 'large') {
+    if (saved === '58mm' || saved === '80mm' || saved === '88mm' || saved === 'large') {
       return saved;
     }
   } catch {
@@ -94,11 +110,10 @@ const ReceiptPaperBody = React.memo(function ReceiptPaperBody({
     [shopProfile.receiptFooter]
   );
 
-  const receiptNo = receipt.data.receiptNo;
+  const receiptNo = getReceiptNumber(receipt);
   const qrValue = receiptNo.trim().toUpperCase();
-  // Version 1 (21x21) Alphanumeric holds 20 chars at Level M (high thermal tolerance) & 25 at Level L
   const qrLevel: 'L' | 'M' = qrValue.length <= 20 ? 'M' : 'L';
-  const qrSize = isLarge ? 96 : is58 ? 76 : 88;
+  const qrSize = isLarge ? 108 : is58 ? 78 : paperSize === '88mm' ? 100 : 92;
 
   const dateStr =
     receipt.kind === 'combined'
@@ -126,6 +141,8 @@ const ReceiptPaperBody = React.memo(function ReceiptPaperBody({
       ? receipt.data.totalAmount
       : receipt.kind === 'charging'
       ? receipt.data.amount
+      : receipt.kind === 'terminal'
+      ? receipt.data.price
       : receipt.kind === 'return'
       ? receipt.data.refundAmount
       : receipt.kind === 'warranty_claim'
@@ -187,15 +204,31 @@ const ReceiptPaperBody = React.memo(function ReceiptPaperBody({
     }
     if (receipt.kind === 'charging') {
       const c = receipt.data;
-      const name = `${c.batteryName}${c.voltage ? ` ${c.voltage}` : ''} (Charging)`;
+      return resolveChargingBatteries(c).map((battery) => ({
+        name: `${battery.batteryName}${battery.voltage ? ` ${battery.voltage}` : ''} (Charging)`,
+        sub: `${battery.handoverStatus === 'received' ? 'Received' : 'Not received'} · ${
+          battery.paymentStatus === 'paid' ? 'Paid' : 'Payment pending'
+        }`,
+        qty: '1',
+        warr: battery.serialNumber || '—',
+        amount: formatReceiptNumber(battery.amount),
+        rawAmount: battery.amount,
+      }));
+    }
+    if (receipt.kind === 'terminal') {
+      const terminal = receipt.data;
+      const quantity = Math.max(1, terminal.quantity || 1);
       return [
         {
-          name,
-          sub: undefined,
-          qty: '1',
+          name: terminal.terminalName,
+          sub:
+            quantity > 1
+              ? `@ ${formatReceiptNumber(terminal.unitPrice ?? terminal.price / quantity)} each`
+              : undefined,
+          qty: String(quantity),
           warr: '—',
-          amount: formatReceiptNumber(c.amount),
-          rawAmount: c.amount,
+          amount: formatReceiptNumber(terminal.price),
+          rawAmount: terminal.price,
         },
       ];
     }
@@ -284,10 +317,22 @@ const ReceiptPaperBody = React.memo(function ReceiptPaperBody({
         value: combinedWarranties || 'No Warranty',
       });
     } else if (receipt.kind === 'charging') {
+      const handover = getChargingHandoverSummary(receipt.data);
       rows.push({
         label: 'Status',
-        value: receipt.data.paymentStatus === 'paid' ? 'Paid' : 'Pay on Pickup',
+        value: getChargingTicketPaymentStatus(receipt.data) === 'paid' ? 'Paid' : 'Payment Pending',
       });
+      rows.push({
+        label: 'Handover',
+        value: handover.isComplete
+          ? 'All received'
+          : handover.receivedCount > 0
+            ? `Partial · ${handover.receivedCount}/${handover.totalCount} received`
+            : 'Not received',
+      });
+      if (receipt.data.batteries && receipt.data.batteries.length > 1) {
+        rows.push({ label: 'Batteries', value: String(receipt.data.batteries.length) });
+      }
     } else if (receipt.kind === 'return') {
       rows.push({
         label: 'Return Type',
@@ -309,7 +354,7 @@ const ReceiptPaperBody = React.memo(function ReceiptPaperBody({
   const showWarrantyExpired =
     receipt.kind === 'battery' && batteryWarranty?.state === 'expired';
   const showChargingReceived =
-    (receipt.kind === 'charging' && receipt.data.status === 'delivered') ||
+    (receipt.kind === 'charging' && isChargingTicketDelivered(receipt.data)) ||
     (receipt.kind === 'combined' &&
       combinedChargingReceivedDate !== null &&
       combinedChargingReceivedDate !== undefined);
@@ -364,9 +409,6 @@ const ReceiptPaperBody = React.memo(function ReceiptPaperBody({
           <p className="font-medium text-slate-950">Proprietor: {proprietorName}</p>
         )}
         <p className="font-bold text-slate-950">{servedBy}</p>
-        {shopProfile.address && (
-          <p className="font-medium text-slate-950 break-words">{shopProfile.address}</p>
-        )}
       </div>
 
       {/* 2. BORDERED CUSTOMER DETAILS TABLE */}
@@ -411,7 +453,7 @@ const ReceiptPaperBody = React.memo(function ReceiptPaperBody({
               <th
                 className={`${cellPad} text-center font-bold border-r border-slate-950 whitespace-nowrap w-[16%]`}
               >
-                Warr
+                {receipt.kind === 'charging' ? 'Serial' : 'Warr'}
               </th>
               <th
                 className={`${cellPad} text-right font-bold whitespace-nowrap w-[26%]`}
@@ -712,6 +754,15 @@ const ReceiptPaperBody = React.memo(function ReceiptPaperBody({
           Scan QR to verify bill record
         </p>
       </div>
+      {shopProfile.address && (
+        <p
+          className={`receipt-keep-together border-t border-dashed border-slate-400 pt-1.5 mt-1 text-center font-medium text-slate-700 print:text-slate-950 break-words ${
+            isLarge ? 'text-[10.5px]' : is58 ? 'text-[7.5px]' : 'text-[8.8px]'
+          }`}
+        >
+          {shopProfile.address}
+        </p>
+      )}
     </div>
   );
 });
@@ -734,6 +785,9 @@ export function ReceiptModal() {
   const [paperSize, setPaperSize] = useState<PrintPaperSize>(getSavedPaperSize);
   const [instantPrintOnSave, setInstantPrintOnSave] = useState<boolean>(isInstantPrintEnabled);
   const [pendingPngExport, setPendingPngExport] = useState(false);
+  const [chargingPaymentChoices, setChargingPaymentChoices] = useState<
+    Record<string, 'paid' | 'pending'>
+  >({});
 
   const hiddenQrCanvasRef = useRef<HTMLDivElement | null>(null);
   const printPortalRef = useRef<HTMLDivElement | null>(null);
@@ -790,6 +844,20 @@ export function ReceiptModal() {
     return encodeBillToUrl(liveReceipt, shopProfile);
   }, [liveReceipt, shopProfile]);
 
+  const whatsappUrl = useMemo(() => {
+    if (!liveReceipt || !shopProfile) return '';
+    const customerPhone =
+      'mobileNumber' in liveReceipt.data ? liveReceipt.data.mobileNumber || '' : '';
+    const receiptNo = getReceiptNumber(liveReceipt);
+    const billReference = isLocalBillUrl(qrUrl)
+      ? `Open this bill in the shop POS using receipt number ${receiptNo}.`
+      : qrUrl;
+    const message = `${resolveReceiptShopName(shopProfile.shopName)}\nBill: ${
+      receiptNo
+    }\n${billReference}`;
+    return buildWhatsAppShareUrl(customerPhone, message);
+  }, [liveReceipt, shopProfile, qrUrl]);
+
   /**
    * Synchronize @page print dimensions synchronously from the exact measured height of the
    * off-screen thermal print portal. Guarantees continuous roll printers (58mm / 80mm) receive
@@ -804,52 +872,33 @@ export function ReceiptModal() {
       document.head.appendChild(styleEl);
     }
 
-    const portalEl = printPortalRef.current;
-    if (portalEl) {
-      portalEl.style.zoom = '1';
-    }
-
     if (size === 'large') {
+      const portalEl = printPortalRef.current;
       const measuredPx = portalEl
         ? Math.max(portalEl.scrollHeight, portalEl.getBoundingClientRect().height)
         : 0;
-      const measuredMm = measuredPx * PX_TO_MM;
-      // Fit safely inside a single A4 (297mm) or US Letter (279mm) page with 6mm top/bottom margin
-      const MAX_SINGLE_PAGE_MM = 254;
-      if (portalEl && measuredMm > MAX_SINGLE_PAGE_MM) {
-        const fitZoom = Math.max(0.66, Math.floor((MAX_SINGLE_PAGE_MM / measuredMm) * 100) / 100);
-        portalEl.style.zoom = String(fitZoom);
-      }
-      styleEl.textContent = `@media print { @page { size: A4 portrait; margin: 6mm; } }`;
+      const measuredHeightMm = measuredPx * PX_TO_MM;
+      const fitScale = measuredHeightMm > 0 ? Math.min(1, 281 / measuredHeightMm) : 1;
+      styleEl.textContent = `@media print { @page { size: A4 portrait; margin: 0mm; } #thermal-print-portal.thermal-large { zoom: ${fitScale}; } }`;
       return;
     }
 
-    const rollWidthMm = size === '58mm' ? 58 : 80;
+    const rollWidthMm = size === '58mm' ? 58 : size === '88mm' ? 88 : 80;
+    const portalEl = printPortalRef.current;
     const measuredPx = portalEl
       ? Math.max(portalEl.scrollHeight, portalEl.getBoundingClientRect().height)
       : 0;
-    // Exact CSS px -> mm + 14mm safety cutter cushion so receipt never spills onto a 2nd page
+    // Exact CSS px -> mm + 6mm bottom cutter margin so short compact bills waste zero paper
     const exactHeightMm =
-      measuredPx > 0 ? Math.max(76, Math.ceil(measuredPx * PX_TO_MM) + 14) : 135;
+      measuredPx > 0 ? Math.max(66, Math.ceil(measuredPx * PX_TO_MM) + 6) : 120;
 
     styleEl.textContent = `@media print { @page { size: ${rollWidthMm}mm ${exactHeightMm}mm; margin: 0mm; } }`;
   }, []);
 
-  // Keep dynamic @page dimensions synced immediately before paint & once fonts settle
+  // Keep dynamic @page dimensions synced immediately before paint whenever content or size changes
   useLayoutEffect(() => {
     if (!liveReceipt || !shopProfile) return;
     syncDynamicPrintPageStyle(paperSize);
-    let cancelled = false;
-    if (typeof document !== 'undefined' && document.fonts?.ready) {
-      void document.fonts.ready.then(() => {
-        if (!cancelled) {
-          syncDynamicPrintPageStyle(paperSize);
-        }
-      });
-    }
-    return () => {
-      cancelled = true;
-    };
   }, [liveReceipt, shopProfile, paperSize, syncDynamicPrintPageStyle]);
 
   // Clean up dynamic @page style when ReceiptModal closes so other views print normally
@@ -897,7 +946,7 @@ export function ReceiptModal() {
         action: 'bill_print',
         title: `Bill Printed (${sizeLabel})`,
         detail: `${kindLabel} bill for ${liveReceipt.data.customerName} printed on ${sizeLabel} layout.`,
-        refNo: liveReceipt.data.receiptNo,
+        refNo: liveReceiptNo,
       });
     }
 
@@ -915,7 +964,7 @@ export function ReceiptModal() {
   // Instant auto-print after single paint frame when triggered from Print buttons or Auto-Print mode
   useEffect(() => {
     if (!liveReceipt || !autoPrintReceipt) return;
-    const printKey = `${liveReceipt.kind}:${liveReceipt.data.id}:${liveReceipt.data.receiptNo}`;
+    const printKey = `${liveReceipt.kind}:${liveReceipt.data.id}:${liveReceiptNo}`;
     if (lastAutoPrintedKeyRef.current === printKey) return;
     lastAutoPrintedKeyRef.current = printKey;
 
@@ -937,7 +986,7 @@ export function ReceiptModal() {
         if (pngUrl) {
           const link = document.createElement('a');
           link.href = pngUrl;
-          link.download = `${(shopProfile.shopName || 'Al-Makka-Battery').replace(/[^a-z0-9]+/gi, '-')}-${liveReceipt.data.receiptNo}.png`;
+          link.download = `${(shopProfile.shopName || 'Al-Makka-Battery').replace(/[^a-z0-9]+/gi, '-')}-${liveReceiptNo}.png`;
           document.body.appendChild(link);
           link.click();
           document.body.removeChild(link);
@@ -987,7 +1036,7 @@ export function ReceiptModal() {
 
   const combinedHasPendingCharging =
     liveReceipt?.kind === 'combined' &&
-    combinedLinkedCharging.some((t) => t.status !== 'delivered');
+    combinedLinkedCharging.some((t) => !isChargingTicketDelivered(t));
   const combinedAllChargingReceived =
     liveReceipt?.kind === 'combined' &&
     combinedLinkedCharging.length > 0 &&
@@ -1000,14 +1049,37 @@ export function ReceiptModal() {
         .slice(-1)[0] || ''
     : null;
 
-  if (!liveReceipt || !shopProfile) return null;
+  const chargingTicketId =
+    liveReceipt?.kind === 'charging' ? liveReceipt.data.id : '';
+  useEffect(() => {
+    if (liveReceipt?.kind !== 'charging') return;
+    setChargingPaymentChoices(
+      Object.fromEntries(
+        resolveChargingBatteries(liveReceipt.data).map((battery) => [
+          battery.id,
+          battery.paymentStatus,
+        ])
+      )
+    );
+  }, [chargingTicketId]);
 
+  if (!liveReceipt || !shopProfile) return null;
+  const liveReceiptNo = getReceiptNumber(liveReceipt);
+
+  const chargingHandover =
+    liveReceipt.kind === 'charging' ? getChargingHandoverSummary(liveReceipt.data) : null;
   const isChargingReceived =
-    (liveReceipt.kind === 'charging' && liveReceipt.data.status === 'delivered') ||
-    combinedAllChargingReceived;
+    (chargingHandover?.isComplete ?? false) || combinedAllChargingReceived;
+  const isChargingPartial =
+    !!chargingHandover &&
+    chargingHandover.receivedCount > 0 &&
+    !chargingHandover.isComplete;
+  const hasPendingCharging =
+    (!!chargingHandover && !chargingHandover.isComplete) || combinedHasPendingCharging;
   const isChargingNotReceived =
-    (liveReceipt.kind === 'charging' && liveReceipt.data.status !== 'delivered') ||
-    combinedHasPendingCharging;
+    (!!chargingHandover && chargingHandover.receivedCount === 0) || combinedHasPendingCharging;
+  const chargingRows =
+    liveReceipt.kind === 'charging' ? resolveChargingBatteries(liveReceipt.data) : [];
   const liveBatteryWarranty =
     liveReceipt.kind === 'battery' ? evaluateBatteryWarranty(liveReceipt.data) : null;
   const isWarrantyOut =
@@ -1019,6 +1091,8 @@ export function ReceiptModal() {
       ? 'thermal-large'
       : paperSize === '58mm'
       ? 'thermal-58mm'
+      : paperSize === '88mm'
+      ? 'thermal-88mm'
       : 'thermal-80mm';
 
   return (
@@ -1027,9 +1101,9 @@ export function ReceiptModal() {
       {pendingPngExport && (
         <div ref={hiddenQrCanvasRef} className="hidden" aria-hidden="true">
           <QRCodeCanvas
-            value={liveReceipt.data.receiptNo.trim().toUpperCase()}
+            value={liveReceiptNo.trim().toUpperCase()}
             size={360}
-            level={liveReceipt.data.receiptNo.trim().length <= 20 ? 'M' : 'L'}
+            level={liveReceiptNo.trim().length <= 20 ? 'M' : 'L'}
             marginSize={2}
             bgColor="#FFFFFF"
             fgColor="#000000"
@@ -1066,6 +1140,11 @@ export function ReceiptModal() {
                   NOT RECEIVED
                 </span>
               )}
+              {isChargingPartial && chargingHandover && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 border border-amber-400 bg-amber-50 text-amber-800 text-[10px] font-extrabold uppercase tracking-wider rounded">
+                  PARTIAL · {chargingHandover.receivedCount}/{chargingHandover.totalCount}
+                </span>
+              )}
               {isWarrantyOut && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 border-2 border-red-700 bg-red-50 text-red-700 text-[10px] font-black uppercase tracking-wider rounded">
                   <ShieldAlert className="w-3 h-3" />
@@ -1090,6 +1169,7 @@ export function ReceiptModal() {
                   [
                     { id: '58mm', label: '58mm' },
                     { id: '80mm', label: '80mm' },
+                    { id: '88mm', label: '88mm' },
                     { id: 'large', label: 'A4' },
                   ] as const
                 ).map((opt) => (
@@ -1142,6 +1222,15 @@ export function ReceiptModal() {
                 Print
               </button>
 
+              <a
+                href={whatsappUrl}
+                title="Open the installed WhatsApp app"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap"
+              >
+                <MessageCircle className="w-3.5 h-3.5" />
+                WhatsApp
+              </a>
+
               <button
                 type="button"
                 onClick={() => setActiveReceipt(null)}
@@ -1153,7 +1242,7 @@ export function ReceiptModal() {
             </div>
           </div>
 
-          {/* Paper Preview Area (Matches Actual Printable Width of 58mm / 80mm / A4) */}
+          {/* Paper Preview Area (Matches the selected thermal-roll or A4 paper width) */}
           <div className="p-3 sm:p-4 bg-slate-100/85 flex justify-center max-h-[68vh] sm:max-h-[74vh] overflow-y-auto">
             <div
               className={`bg-white border border-slate-300 shadow-sm ${
@@ -1161,6 +1250,8 @@ export function ReceiptModal() {
                   ? 'w-full max-w-[490px] p-4 sm:p-5'
                   : paperSize === '58mm'
                   ? 'w-[220px] px-4 py-3'
+                  : paperSize === '88mm'
+                  ? 'w-[333px] max-w-full px-4 py-3.5'
                   : 'w-[302px] max-w-full px-4 py-3.5'
               }`}
             >
@@ -1189,17 +1280,51 @@ export function ReceiptModal() {
                 Press <kbd className="font-mono-num font-bold text-slate-600">Enter</kbd> to print ·{' '}
                 <kbd className="font-mono-num font-bold text-slate-600">Esc</kbd> to close
               </span>
-              {isChargingNotReceived && liveReceipt.kind === 'charging' && (
-                <button
-                  type="button"
-                  onClick={() => void deliverChargingTicket(liveReceipt.data.id)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors cursor-pointer"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  Mark Received
-                </button>
+              {hasPendingCharging && liveReceipt.kind === 'charging' && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {chargingRows
+                    .filter((battery) => battery.handoverStatus !== 'received')
+                    .map((battery) => (
+                      <div
+                        key={battery.id}
+                        className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-1.5"
+                      >
+                        <span className="px-1 text-[11px] font-semibold text-slate-700">
+                          {battery.batteryName} · {formatReceiptNumber(battery.amount)}
+                        </span>
+                        <select
+                          aria-label={`Payment status for ${battery.batteryName}`}
+                          value={chargingPaymentChoices[battery.id] ?? battery.paymentStatus}
+                          onChange={(event) =>
+                            setChargingPaymentChoices((current) => ({
+                              ...current,
+                              [battery.id]: event.target.value as 'paid' | 'pending',
+                            }))
+                          }
+                          className="h-8 rounded-md border border-slate-300 bg-white px-2 text-[11px] font-semibold"
+                        >
+                          <option value="paid">Paid</option>
+                          <option value="pending">Pending</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void deliverChargingTicket(
+                              liveReceipt.data.id,
+                              battery.id,
+                              chargingPaymentChoices[battery.id] ?? battery.paymentStatus
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-800 cursor-pointer"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          Receive
+                        </button>
+                      </div>
+                    ))}
+                </div>
               )}
-              {isChargingNotReceived && liveReceipt.kind === 'combined' && (
+              {hasPendingCharging && liveReceipt.kind === 'combined' && (
                 <button
                   type="button"
                   onClick={() => void deliverCombinedBillCharging(liveReceipt.data.id)}

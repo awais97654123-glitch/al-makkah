@@ -1,8 +1,13 @@
 import type { ReceiptData, ShopProfile } from '../types/pos';
-import { formatDateDisplay } from './validation';
+import { formatDateDisplay, getTerminalReceiptNo } from './validation';
 import { evaluateBatteryWarranty } from './warranty';
+import {
+  getChargingHandoverSummary,
+  getChargingTicketPaymentStatus,
+  resolveChargingBatteries,
+} from './charging';
 
-export type PublicBillKind = 'm' | 'b' | 'c' | 'r' | 't' | 'w';
+export type PublicBillKind = 'm' | 'b' | 'c' | 'r' | 't' | 'w' | 'x';
 
 export interface PublicBillItemRow {
   n: string; // name
@@ -10,6 +15,9 @@ export interface PublicBillItemRow {
   up: number; // unitPrice
   am: number; // lineTotal
   w?: string; // compact warranty label
+  sn?: string; // battery serial number
+  hs?: 'pending' | 'received'; // charging handover status
+  ps?: 'paid' | 'pending'; // charging payment status
 }
 
 export interface PublicBillPayload {
@@ -43,7 +51,9 @@ export interface PublicBillPayload {
   pc?: number; // paidCash (battery selling only)
   pb?: number; // paidBank (battery selling only)
   pscr?: number; // paidScrap (battery selling only)
-  st?: 'charging' | 'ready' | 'received'; // charging status
+  st?: 'charging' | 'ready' | 'partial' | 'received'; // charging status
+  rc?: number; // charging batteries received
+  bc?: number; // charging battery count
   dd?: string; // delivered/received date
   ps?: 'paid' | 'pending'; // paymentStatus
   rt?: string; // returnType or claimAction label
@@ -301,6 +311,8 @@ export function buildPublicBillPayload(
 
   if (receipt.kind === 'charging') {
     const c = receipt.data;
+    const batteries = resolveChargingBatteries(c).slice(0, 20);
+    const handover = getChargingHandoverSummary(c);
     return {
       ...base,
       k: 'c',
@@ -309,12 +321,29 @@ export function buildPublicBillPayload(
       ts: formatReceiptTimestamp(c.dropDate, c.createdAt),
       cn: c.customerName.slice(0, 60),
       ...(c.mobileNumber ? { m: c.mobileNumber.slice(0, 25) } : {}),
-      bn: c.batteryName.slice(0, 80),
+      bn: (batteries.length > 1 ? `${batteries.length} Batteries` : c.batteryName).slice(0, 80),
+      it: batteries.map((battery) => ({
+        n: `${battery.batteryName}${battery.voltage ? ` ${battery.voltage}` : ''}`.slice(0, 56),
+        q: 1,
+        up: battery.amount,
+        am: battery.amount,
+        ...(battery.serialNumber ? { sn: battery.serialNumber.slice(0, 80) } : {}),
+        hs: battery.handoverStatus,
+        ps: battery.paymentStatus,
+      })),
       sp: c.voltage.slice(0, 30),
       tot: c.amount,
-      st: c.status === 'delivered' ? 'received' : c.status,
+      st: handover.isComplete
+        ? 'received'
+        : handover.receivedCount > 0
+          ? 'partial'
+          : c.status === 'delivered'
+            ? 'received'
+            : c.status,
+      rc: handover.receivedCount,
+      bc: handover.totalCount,
       ...(c.deliveredDate ? { dd: c.deliveredDate } : {}),
-      ps: c.paymentStatus,
+      ps: getChargingTicketPaymentStatus(c),
       ...(c.notes ? { nt: c.notes.slice(0, 80) } : {}),
     };
   }
@@ -336,6 +365,32 @@ export function buildPublicBillPayload(
       ...(r.originalReceiptNo ? { or: r.originalReceiptNo } : {}),
       tot: r.refundAmount,
       ...(r.reason ? { nt: r.reason.slice(0, 80) } : {}),
+    };
+  }
+
+  if (receipt.kind === 'terminal') {
+    const terminal = receipt.data;
+    const quantity = Math.max(1, terminal.quantity || 1);
+    const unitPrice = terminal.unitPrice ?? terminal.price / quantity;
+    return {
+      ...base,
+      k: 'x',
+      no: terminal.receiptNo || getTerminalReceiptNo(terminal),
+      d: terminal.saleDate,
+      ts: formatReceiptTimestamp(terminal.saleDate, terminal.createdAt),
+      cn: terminal.customerName || 'Walk-in Customer',
+      ...(terminal.mobileNumber ? { m: terminal.mobileNumber.slice(0, 25) } : {}),
+      bn: terminal.terminalName.slice(0, 80),
+      q: quantity,
+      up: unitPrice,
+      it: [{
+        n: terminal.terminalName.slice(0, 56),
+        q: quantity,
+        up: unitPrice,
+        am: terminal.price,
+      }],
+      tot: terminal.price,
+      ...(terminal.notes ? { nt: terminal.notes.slice(0, 80) } : {}),
     };
   }
 
@@ -367,6 +422,24 @@ export function encodeBillToUrl(receipt: ReceiptData, shop: ShopProfile): string
   return `${origin}/?bill=${encoded}`;
 }
 
+export function buildWhatsAppShareUrl(phone: string, message: string): string {
+  let digits = phone.replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (/^03\d{9}$/.test(digits)) digits = `92${digits.slice(1)}`;
+  const recipient = digits.length >= 8 && digits.length <= 15 ? digits : '';
+  const recipientQuery = recipient ? `phone=${recipient}&` : '';
+  return `whatsapp://send?${recipientQuery}text=${encodeURIComponent(message)}`;
+}
+
+export function isLocalBillUrl(url: string): boolean {
+  try {
+    const hostname = new URL(url).hostname;
+    return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
 export function decodeBillFromUrlParam(param: string): PublicBillPayload | null {
   try {
     const clean = param.trim();
@@ -394,7 +467,7 @@ export function decodeBillFromUrlParam(param: string): PublicBillPayload | null 
  * Extracts a receipt number (e.g. CHG-261119-1234, BAT-..., POS-..., AMB-...) from ANY scanned QR value:
  * 1. Full Digital Bill URL (?bill=...) — old bills
  * 2. Legacy multiline QR payload (BILL:CHG-...) — old bills
- * 3. Direct receipt code string (POS-, AMB-, CHG-, BAT-, RET-, TZB-, WRN-) — old & new bills
+ * 3. Direct receipt code string (POS-, AMB-, CHG-, BAT-, RET-, TZB-, TRM-, WRN-) — old & new bills
  * 4. "Order <code...>" prefix or clean single alphanumeric token
  */
 export function extractReceiptNoFromScan(rawScan: string): string | null {
@@ -414,8 +487,8 @@ export function extractReceiptNoFromScan(rawScan: string): string | null {
     return legacyMatch[1].trim();
   }
 
-  // 3. Direct receipt prefix match (POS-, AMB-, CHG-, BAT-, RET-, TZB-, WRN-)
-  const codeMatch = trimmed.match(/\b((?:POS|AMB|CHG|BAT|RET|TZB|WRN)-[A-Za-z0-9-]+)\b/i);
+  // 3. Direct receipt prefix match
+  const codeMatch = trimmed.match(/\b((?:POS|AMB|CHG|BAT|RET|TZB|TRM|WRN)-[A-Za-z0-9_-]+)\b/i);
   if (codeMatch && codeMatch[1]) {
     return codeMatch[1].toUpperCase();
   }
@@ -591,10 +664,10 @@ function drawQrCornerBrackets(
  * matching the structured thermal receipt layout:
  * - Logo Icon ONLY + Single Shop Name + Phone / Mobile / Email / Proprietor / Served By
  * - Bordered Customer Details Table
- * - Dark-Header Product Details Table (Product / Battery | Qty | Warr | Amount)
+ * - Dark-Header Product Details Table (Product / Battery | Qty | Warr or Serial | Amount)
  * - Exact Deduction Summary (Discount; and Scrap / Bank / Cash / Remaining ONLY for Battery Selling)
  * - English Terms & Conditions
- * - Compact Corner-Bracket Framed Scannable QR Code
+ * - Compact Corner-Bracket Framed Direct-Bill QR Code and Shop Address at the bottom
  */
 export function renderBillToPngDataUrl(
   payload: PublicBillPayload,
@@ -619,7 +692,6 @@ export function renderBillToPngDataUrl(
   if (payload.em) headerLines.push({ text: `Email: ${payload.em}` });
   if (payload.pr) headerLines.push({ text: `Proprietor: ${payload.pr}` });
   headerLines.push({ text: servedBy, bold: true });
-  if (payload.a) headerLines.push({ text: payload.a });
 
   // Customer details table rows
   const customerRows: [string, string][] = [
@@ -636,6 +708,9 @@ export function renderBillToPngDataUrl(
     customerRows.push(['Warranty', wText]);
   } else if (payload.k === 'c') {
     customerRows.push(['Status', payload.ps === 'paid' ? 'Paid' : 'Pay on Pickup']);
+    if (payload.it && payload.it.length > 1) {
+      customerRows.push(['Batteries', String(payload.it.length)]);
+    }
   } else if (payload.k === 'r' && payload.rt) {
     customerRows.push(['Return Type', payload.rt]);
   } else if (payload.k === 'w' && payload.or) {
@@ -663,12 +738,21 @@ export function renderBillToPngDataUrl(
   })();
 
   const productRows: { name: string; sub?: string; qty: string; warr: string; amount: string }[] =
-    payload.k === 'm' && Array.isArray(payload.it) && payload.it.length > 0
+    (payload.k === 'm' || payload.k === 'c' || payload.k === 'x') &&
+    Array.isArray(payload.it) &&
+    payload.it.length > 0
       ? payload.it.map((row) => ({
           name: row.n,
-          sub: row.q > 1 ? `@ ${formatReceiptNumber(row.up)}` : undefined,
+          sub:
+            payload.k === 'c' && row.hs
+              ? `${row.hs === 'received' ? 'Received' : 'Not received'} · ${
+                  row.ps === 'paid' ? 'Paid' : 'Payment pending'
+                }`
+              : row.q > 1
+                ? `@ ${formatReceiptNumber(row.up)}`
+                : undefined,
           qty: String(row.q),
-          warr: row.w || '—',
+          warr: payload.k === 'c' ? row.sn || '—' : payload.k === 'x' ? 'pcs' : row.w || '—',
           amount: formatReceiptNumber(row.am),
         }))
       : [
@@ -710,8 +794,12 @@ export function renderBillToPngDataUrl(
   const wrappedConditions = conditions.map((line) =>
     wrapCanvasText(mCtx, `• ${line}`, contentW - 24)
   );
+  const addressLines = payload.a
+    ? wrapCanvasText(mCtx, payload.a, contentW - 24)
+    : [];
 
   const hasChargingStamp = payload.k === 'c' && payload.st === 'received';
+  const hasChargingPartialStamp = payload.k === 'c' && payload.st === 'partial';
   const hasWarrantyOutStamp = (payload.k === 'b' || payload.k === 'w') && payload.ws === 'out';
   const hasWarrantyExpiredStamp = payload.k === 'b' && payload.ws === 'expired';
 
@@ -739,11 +827,15 @@ export function renderBillToPngDataUrl(
     summaryRowsCount = 1; // Total / Refund
   }
   const summaryH = summaryRowsCount > 0 ? summaryRowsCount * 33 + 22 : 8;
-  const stampH = hasChargingStamp || hasWarrantyOutStamp || hasWarrantyExpiredStamp ? 92 : 0;
+  const stampH =
+    hasChargingStamp || hasChargingPartialStamp || hasWarrantyOutStamp || hasWarrantyExpiredStamp
+      ? 92
+      : 0;
   const condLinesTotal = wrappedConditions.reduce((s, lines) => s + lines.length, 0);
   const conditionsH = 30 + condLinesTotal * 20 + 20;
   const qrBoxSize = 152;
   const qrH = qrCanvas ? qrBoxSize + 64 : 38;
+  const addressH = addressLines.length > 0 ? addressLines.length * 20 + 12 : 0;
   const bottomPad = 24;
 
   const height =
@@ -756,6 +848,7 @@ export function renderBillToPngDataUrl(
     stampH +
     conditionsH +
     qrH +
+    addressH +
     bottomPad;
 
   const canvas = document.createElement('canvas');
@@ -838,7 +931,11 @@ export function renderBillToPngDataUrl(
   ctx.fillText('Product / Battery', pad + 10, prodTop + 23);
   ctx.textAlign = 'center';
   ctx.fillText('Qty', pad + colNameW + colQtyW / 2, prodTop + 23);
-  ctx.fillText('Warr', pad + colNameW + colQtyW + colWarrW / 2, prodTop + 23);
+  ctx.fillText(
+    payload.k === 'c' ? 'Serial' : payload.k === 'x' ? 'Unit' : 'Warr',
+    pad + colNameW + colQtyW + colWarrW / 2,
+    prodTop + 23
+  );
   ctx.textAlign = 'right';
   ctx.fillText('Amount', pad + contentW - 10, prodTop + 23);
 
@@ -1070,6 +1167,25 @@ export function renderBillToPngDataUrl(
     );
     ctx.restore();
     y += stampH;
+  } else if (hasChargingPartialStamp) {
+    ctx.save();
+    ctx.fillStyle = '#FFFBEB';
+    ctx.strokeStyle = '#B45309';
+    ctx.lineWidth = 2.6;
+    ctx.fillRect(pad + 44, y + 6, contentW - 88, 66);
+    ctx.strokeRect(pad + 44, y + 6, contentW - 88, 66);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#92400E';
+    ctx.font = '900 20px "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillText('PARTIALLY RECEIVED', width / 2, y + 36);
+    ctx.font = '700 13px "JetBrains Mono", ui-monospace, monospace';
+    ctx.fillText(
+      `${payload.rc || 0}/${payload.bc || 0} BATTERIES RECEIVED`,
+      width / 2,
+      y + 58
+    );
+    ctx.restore();
+    y += stampH;
   } else if (hasChargingStamp) {
     ctx.save();
     ctx.fillStyle = '#ECFDF5';
@@ -1148,6 +1264,23 @@ export function renderBillToPngDataUrl(
   y += 18;
   ctx.font = '500 12.5px "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillText('Scan QR to verify bill record', width / 2, y);
+  y += 22;
+  if (addressLines.length > 0) {
+    ctx.strokeStyle = '#94A3B8';
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(pad, y - 10);
+    ctx.lineTo(pad + contentW, y - 10);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#334155';
+    ctx.textAlign = 'center';
+    ctx.font = '500 13px "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif';
+    for (const line of addressLines) {
+      ctx.fillText(line, width / 2, y);
+      y += 18;
+    }
+  }
 
   return canvas.toDataURL('image/png');
 }

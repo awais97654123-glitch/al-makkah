@@ -137,6 +137,9 @@ export interface ChargingTicket {
   mobileNumber: string;
   batteryName: string;
   voltage: string;
+  serialNumber?: string;
+  batteries?: ChargingBatteryItem[];
+  batteryStates?: Record<string, ChargingBatteryState>;
   amount: number;
   paymentStatus: PaymentStatus;
   paidCash?: number;
@@ -147,6 +150,20 @@ export interface ChargingTicket {
   notes: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
+}
+
+export interface ChargingBatteryItem {
+  id?: string;
+  batteryName: string;
+  voltage: string;
+  serialNumber: string;
+  amount: number;
+}
+
+export interface ChargingBatteryState {
+  handoverStatus: 'pending' | 'received';
+  paymentStatus: PaymentStatus;
+  deliveredDate: string;
 }
 
 export interface BatteryReturn {
@@ -193,9 +210,15 @@ export interface TehzabSale {
 export interface TerminalSale {
   id: string;
   ownerId: string;
+  receiptNo?: string;
   saleDate: string;
   terminalName: string;
+  quantity?: number;
+  unitPrice?: number;
   price: number;
+  customerName?: string;
+  mobileNumber?: string;
+  notes?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -268,6 +291,7 @@ export type ReceiptData =
   | { kind: 'charging'; data: ChargingTicket }
   | { kind: 'return'; data: BatteryReturn }
   | { kind: 'tehzab'; data: TehzabSale }
+  | { kind: 'terminal'; data: TerminalSale }
   | { kind: 'warranty_claim'; data: WarrantyClaim };
 
 export type ActivityLogCategory =

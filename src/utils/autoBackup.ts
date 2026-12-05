@@ -2,9 +2,7 @@ import {
   collection,
   doc,
   getDoc,
-  getDocFromServer,
   getDocs,
-  getDocsFromServer,
   query,
   where,
   Timestamp,
@@ -164,9 +162,10 @@ async function fetchOwnedCollection<T>(
   subcollection: string
 ): Promise<T[]> {
   const path = `shops/${uid}/${subcollection}`;
-  const q = query(collection(db, path), where('ownerId', '==', uid));
   try {
-    const snap = await getDocsFromServer(q).catch(() => getDocs(q));
+    const snap = await getDocs(
+      query(collection(db, path), where('ownerId', '==', uid))
+    );
     return snap.docs.map((d) => {
       const normalized = normalizeFirestoreValue(d.data()) as Record<string, unknown>;
       return {
@@ -187,8 +186,7 @@ export async function fetchFreshFirestoreShopBackup(
   let shopProfile: ShopProfile | null = fallbackProfile ?? null;
 
   try {
-    const profileRef = doc(db, 'shops', uid);
-    const profileSnap = await getDocFromServer(profileRef).catch(() => getDoc(profileRef));
+    const profileSnap = await getDoc(doc(db, 'shops', uid));
     if (profileSnap.exists()) {
       shopProfile = normalizeFirestoreValue(profileSnap.data()) as ShopProfile;
     }
@@ -223,7 +221,7 @@ export async function fetchFreshFirestoreShopBackup(
     fetchOwnedCollection<ShopBarcodeItem>(uid, 'barcodeItems'),
     fetchOwnedCollection<CombinedBill>(uid, 'combinedBills'),
     fetchOwnedCollection<WarrantyClaim>(uid, 'warrantyClaims'),
-    fetchOwnedCollection<ShopActivityLog>(uid, 'activityLogs').catch(() => [] as ShopActivityLog[]),
+    fetchOwnedCollection<ShopActivityLog>(uid, 'activityLogs'),
   ]);
 
   return createVerifiedShopBackup({

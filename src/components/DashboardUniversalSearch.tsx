@@ -13,7 +13,13 @@ import {
 } from 'lucide-react';
 import { useShop } from '../context/ShopContext';
 import type { NavPage, ReceiptData } from '../types/pos';
-import { formatCurrency, formatDateDisplay } from '../utils/validation';
+import { formatCurrency, formatDateDisplay, getTerminalReceiptNo } from '../utils/validation';
+import {
+  getChargingHandoverSummary,
+  getChargingTicketPaymentStatus,
+  isChargingTicketDelivered,
+  resolveChargingBatteries,
+} from '../utils/charging';
 
 interface DashboardUniversalSearchProps {
   onNavigate: (page: NavPage) => void;
@@ -174,12 +180,15 @@ export const DashboardUniversalSearch = React.memo(function DashboardUniversalSe
 
     for (const c of chargingTickets) {
       const dateDisp = formatDateDisplay(c.dropDate);
-      const statusLabel =
-        c.status === 'delivered'
-          ? 'Delivered'
+      const handover = getChargingHandoverSummary(c);
+      const statusLabel = isChargingTicketDelivered(c)
+        ? 'Received'
+        : handover.receivedCount > 0
+          ? `Partial · ${handover.receivedCount}/${handover.totalCount} received`
           : c.status === 'ready'
             ? 'Ready for Pickup'
             : 'Charging';
+      const chargingRows = resolveChargingBatteries(c);
       entries.push({
         id: `charging_${c.id}`,
         category: 'charging',
@@ -188,20 +197,24 @@ export const DashboardUniversalSearch = React.memo(function DashboardUniversalSe
         date: c.dropDate,
         customerName: c.customerName || 'Customer',
         mobileNumber: c.mobileNumber || '',
-        itemSummary: `${c.batteryName}${c.voltage ? ` (${c.voltage})` : ''}`,
-        statusNote: `${statusLabel} · ${c.paymentStatus === 'paid' ? 'Paid' : 'Pending'}`,
+        itemSummary: chargingRows
+          .map((battery) => `${battery.batteryName}${battery.voltage ? ` (${battery.voltage})` : ''}`)
+          .join(' / '),
+        statusNote: `${statusLabel} · ${getChargingTicketPaymentStatus(c) === 'paid' ? 'Paid' : 'Payment pending'}`,
         amount: c.amount,
         amountTone: 'positive',
         searchText: [
           c.receiptNo,
           c.customerName,
           c.mobileNumber,
-          c.batteryName,
-          c.voltage,
           c.dropDate,
           dateDisp,
           c.status,
           c.paymentStatus,
+          ...chargingRows.map(
+            (battery) =>
+              `${battery.batteryName} ${battery.voltage} ${battery.serialNumber}`
+          ),
           c.notes,
           'charging',
         ]
@@ -209,7 +222,7 @@ export const DashboardUniversalSearch = React.memo(function DashboardUniversalSe
           .toLowerCase(),
         receipt: { kind: 'charging', data: c },
         chargingId: c.id,
-        chargingStatus: c.status,
+        chargingStatus: isChargingTicketDelivered(c) ? 'delivered' : c.status,
         targetPage: 'charging',
       });
     }
@@ -325,19 +338,21 @@ export const DashboardUniversalSearch = React.memo(function DashboardUniversalSe
 
     for (const trm of terminalSales) {
       const dateDisp = formatDateDisplay(trm.saleDate);
+      const receiptNo = trm.receiptNo || getTerminalReceiptNo(trm);
       entries.push({
         id: `terminal_${trm.id}`,
         category: 'other',
         categoryLabel: 'Terminal',
-        receiptNo: 'NO-BILL',
+        receiptNo,
         date: trm.saleDate,
-        customerName: 'Quick Sale',
-        mobileNumber: '',
-        itemSummary: trm.terminalName,
-        statusNote: 'Terminal item',
+        customerName: trm.customerName || 'Walk-in Customer',
+        mobileNumber: trm.mobileNumber || '',
+        itemSummary: `${trm.terminalName} × ${trm.quantity || 1}`,
+        statusNote: 'Terminal sale',
         amount: trm.price,
         amountTone: 'positive',
-        searchText: [trm.terminalName, trm.saleDate, dateDisp, 'terminal'].join(' ').toLowerCase(),
+        searchText: [receiptNo, trm.terminalName, trm.saleDate, dateDisp, 'terminal'].join(' ').toLowerCase(),
+        receipt: { kind: 'terminal', data: trm },
         targetPage: 'terminal',
       });
     }
@@ -429,7 +444,19 @@ export const DashboardUniversalSearch = React.memo(function DashboardUniversalSe
       if (entry.chargingStatus === 'charging') {
         await markChargingReady(entry.chargingId);
       } else if (entry.chargingStatus === 'ready') {
-        await deliverChargingTicket(entry.chargingId);
+        const ticket = chargingTickets.find((item) => item.id === entry.chargingId);
+        if (!ticket) return;
+        const pendingBatteries = resolveChargingBatteries(ticket).filter(
+          (battery) => battery.handoverStatus !== 'received'
+        );
+        if (pendingBatteries.length > 1) {
+          onOpenBillInScanner(entry.receiptNo);
+          return;
+        }
+        const battery = pendingBatteries[0];
+        if (battery) {
+          await deliverChargingTicket(entry.chargingId, battery.id, battery.paymentStatus);
+        }
       }
     } finally {
       setBusyId(null);

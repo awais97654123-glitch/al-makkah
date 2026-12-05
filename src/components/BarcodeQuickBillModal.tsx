@@ -403,8 +403,6 @@ export const BarcodeQuickBillModal = React.memo(function BarcodeQuickBillModal({
         autoPrint: finalPrint,
       });
       handleResetAndClose();
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Could not save combined bill.');
     } finally {
       setSaving(false);
     }

@@ -17,6 +17,7 @@ export const FIELD_LIMITS = {
   chargingVoltage: 30,
   warranty: 60,
   warrantyCardNo: 60,
+  serialNumber: 80,
   diagnosticFault: 200,
   customerName: 100,
   mobileNumber: 30,
@@ -84,6 +85,10 @@ export function generateReceiptNo(prefix: 'POS' | 'AMB' | 'CHG' | 'RET' | 'TZB' 
   const dd = String(now.getDate()).padStart(2, '0');
   const rand = Math.floor(1000 + Math.random() * 9000);
   return `${prefix}-${yy}${mm}${dd}-${rand}`;
+}
+
+export function getTerminalReceiptNo(record: { id: string }): string {
+  return `TRM-${sanitizeId(record.id)}`;
 }
 
 export function generateDocId(prefix: string): string {

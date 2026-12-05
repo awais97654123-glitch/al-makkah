@@ -159,7 +159,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'receiptNo', 'dropDate', 'customerName', 'mobileNumber',
-          'batteryName', 'voltage', 'amount', 'paymentStatus', 'status',
+          'batteryName', 'voltage', 'serialNumber', 'batteries', 'batteryStates', 'amount', 'paymentStatus', 'status',
           'deliveredDate', 'paidCash', 'paidBank', 'paidScrap', 'notes', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
@@ -169,6 +169,9 @@ service cloud.firestore {
         && data.mobileNumber is string && data.mobileNumber.size() <= 30
         && data.batteryName is string && data.batteryName.size() >= 1 && data.batteryName.size() <= 120
         && data.voltage is string && data.voltage.size() >= 1 && data.voltage.size() <= 30
+        && (!('serialNumber' in data) || (data.serialNumber is string && data.serialNumber.size() <= 80))
+        && (!('batteries' in data) || (data.batteries is list && data.batteries.size() >= 1 && data.batteries.size() <= 20))
+        && (!('batteryStates' in data) || (data.batteryStates is map && data.batteryStates.keys().size() <= 20))
         && data.amount is number && data.amount >= 0 && data.amount <= 1000000
         && data.paymentStatus in ['paid', 'pending']
         && data.status in ['charging', 'ready', 'delivered']
@@ -337,12 +340,19 @@ service cloud.firestore {
           'ownerId', 'saleDate', 'terminalName', 'price', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'saleDate', 'terminalName', 'price', 'createdAt', 'updatedAt'
+          'ownerId', 'receiptNo', 'saleDate', 'terminalName', 'quantity', 'unitPrice',
+          'price', 'customerName', 'mobileNumber', 'notes', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && (!('receiptNo' in data) || isValidReceiptNo(data.receiptNo))
         && isValidDateString(data.saleDate)
         && data.terminalName is string && data.terminalName.size() >= 1 && data.terminalName.size() <= 120
-        && data.price is number && data.price >= 0 && data.price <= 10000000
+        && (!('quantity' in data) || (data.quantity is number && data.quantity > 0 && data.quantity <= 10000))
+        && (!('unitPrice' in data) || (data.unitPrice is number && data.unitPrice >= 0 && data.unitPrice <= 10000000))
+        && data.price is number && data.price >= 0 && data.price <= 100000000
+        && (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 100))
+        && (!('mobileNumber' in data) || (data.mobileNumber is string && data.mobileNumber.size() <= 30))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 300))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -619,14 +629,16 @@ service cloud.firestore {
             // Action 2: Deliver Battery to Customer (Terminal State)
             (
               incoming().status == 'delivered'
-              && incoming().paymentStatus == 'paid'
-              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'deliveredDate', 'updatedAt'])
+              && incoming().paymentStatus in ['paid', 'pending']
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'paymentStatus', 'batteryStates', 'deliveredDate', 'updatedAt'
+              ])
             ) ||
-            // Action 3: Collect Payment or Update Notes while Active
+            // Action 3: Collect Payment or Edit Bill while Active
             (
               incoming().status == existing().status
               && incoming().diff(existing()).affectedKeys().hasOnly([
-                'paymentStatus', 'amount', 'paidCash', 'paidBank', 'paidScrap', 'notes', 'updatedAt'
+                'paymentStatus', 'amount', 'batteries', 'batteryStates', 'paidCash', 'paidBank', 'paidScrap', 'notes', 'updatedAt'
               ])
             )
           )
@@ -722,6 +734,7 @@ service cloud.firestore {
               'customerName',
               'litersLabel',
               'litersNumeric',
+              'quantity',
               'unitPrice',
               'totalAmount',
               'paidCash',
@@ -741,7 +754,7 @@ service cloud.firestore {
       }
 
       // -----------------------------------------------------------------------
-      // Battery Terminal Sales Subcollection (Fast Name + Price Counter Ledger)
+      // Battery Terminal Sales Subcollection
       // -----------------------------------------------------------------------
       match /terminalSales/{terminalId} {
         allow get: if isVerifiedUser()
@@ -771,8 +784,10 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Action: Edit Terminal Name, Price, or Sale Date
-            incoming().diff(existing()).affectedKeys().hasOnly(['terminalName', 'price', 'saleDate', 'updatedAt'])
+            // Action: Edit Terminal Name, Quantity, Unit Price, Total, or Sale Date
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'terminalName', 'quantity', 'unitPrice', 'price', 'saleDate', 'updatedAt'
+            ])
           )
           && isShopOwner(shopId);
 

@@ -9,6 +9,7 @@ import {
   X,
   CheckCircle2,
   Calendar,
+  Eye,
 } from 'lucide-react';
 import { useShop } from '../context/ShopContext';
 import type { TehzabSale } from '../types/pos';
@@ -49,6 +50,7 @@ export const TehzabPage = React.memo(function TehzabPage() {
     createTehzabSale,
     updateTehzabSale,
     deleteTehzabSale,
+    setActiveReceipt,
   } = useShop();
 
   const currency = shopProfile?.currency || 'Rs.';
@@ -59,10 +61,12 @@ export const TehzabPage = React.memo(function TehzabPage() {
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const priceInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Fast Terminal-Style Entry Form: Select Liter + Name (Inventory-suggested) + Price (Saves directly — NO printing)
+  // Fast entry supports carton and loose-piece counts for common pack sizes.
   const [litersNumeric, setLitersNumeric] = useState('1.5');
   const [litersLabel, setLitersLabel] = useState('1.5L');
   const [itemName, setItemName] = useState('');
+  const [cartons, setCartons] = useState('0');
+  const [loosePieces, setLoosePieces] = useState('1');
   const [price, setPrice] = useState(String(Math.round(1.5 * ratePerLiter)));
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
@@ -76,18 +80,27 @@ export const TehzabPage = React.memo(function TehzabPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
   const [editLiters, setEditLiters] = useState('');
+  const [editQuantity, setEditQuantity] = useState('1');
   const [editPrice, setEditPrice] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const piecesPerCarton =
+    Number(litersNumeric) === 1.5 ? 12 : Number(litersNumeric) === 3 ? 6 : 0;
+  const quantity = Math.max(0, Math.round(Number(cartons) || 0)) * piecesPerCarton +
+    Math.max(0, Math.round(Number(loosePieces) || 0));
 
   const handleSelectLiter = (label: string, liters: number) => {
     setLitersLabel(label);
     setLitersNumeric(String(liters));
+    setCartons('0');
+    setLoosePieces('1');
     setPrice(String(Math.round(liters * ratePerLiter)));
     if (formError) setFormError('');
   };
 
   const handleCustomLiterChange = (val: string) => {
     setLitersNumeric(val);
+    setCartons('0');
+    setLoosePieces('1');
     const num = Number(val);
     if (Number.isFinite(num) && num > 0) {
       setLitersLabel(`${val}L`);
@@ -146,7 +159,7 @@ export const TehzabPage = React.memo(function TehzabPage() {
       if (!q) return true;
       return (
         sale.customerName.toLowerCase().includes(q) ||
-        sale.litersLabel.toLowerCase().includes(q) ||
+        `${sale.litersLabel} × ${sale.quantity || 1} pcs`.toLowerCase().includes(q) ||
         sale.saleDate.toLowerCase().includes(q) ||
         String(sale.totalAmount).includes(q)
       );
@@ -176,6 +189,9 @@ export const TehzabPage = React.memo(function TehzabPage() {
     const numLiters = Number(litersNumeric);
     const cleanName = itemName.trim();
     const parsedPrice = Number(price);
+    const cartonCount = Number(cartons);
+    const pieceCount = Number(loosePieces);
+    const totalQuantity = cartonCount * piecesPerCarton + pieceCount;
 
     if (!Number.isFinite(numLiters) || numLiters <= 0) {
       setFormError('Select or enter a valid liter quantity.');
@@ -186,8 +202,28 @@ export const TehzabPage = React.memo(function TehzabPage() {
       nameInputRef.current?.focus();
       return;
     }
-    if (!price.trim() || !Number.isFinite(parsedPrice) || parsedPrice <= 0) {
-      setFormError('Enter a valid selling price.');
+    if (
+      !Number.isInteger(cartonCount) ||
+      cartonCount < 0 ||
+      !Number.isInteger(pieceCount) ||
+      pieceCount < 0 ||
+      totalQuantity < 1 ||
+      totalQuantity > 10000
+    ) {
+      setFormError('Enter between 1 and 10,000 pieces using whole cartons or loose pieces.');
+      return;
+    }
+    if (parsedPrice * totalQuantity > 100000000) {
+      setFormError('The bill total cannot exceed 100,000,000.');
+      return;
+    }
+    if (
+      !price.trim() ||
+      !Number.isFinite(parsedPrice) ||
+      parsedPrice <= 0 ||
+      parsedPrice > 1000000
+    ) {
+      setFormError('Enter a unit price greater than 0 and at most 1,000,000.');
       priceInputRef.current?.focus();
       return;
     }
@@ -195,19 +231,22 @@ export const TehzabPage = React.memo(function TehzabPage() {
     setFormError('');
     setSubmitting(true);
     try {
-      await createTehzabSale({
+      const savedSale = await createTehzabSale({
         saleDate: getTodayDateString(),
         customerName: cleanName,
         mobileNumber: '',
         productType: 'tehzab',
         litersLabel: litersLabel.trim() || `${numLiters}L`,
         litersNumeric: numLiters,
-        quantity: 1,
+        quantity: totalQuantity,
         unitPrice: parsedPrice,
-        totalAmount: parsedPrice,
+        totalAmount: parsedPrice * totalQuantity,
         notes: '',
       });
+      setActiveReceipt({ kind: 'tehzab', data: savedSale }, false);
       setItemName('');
+      setCartons('0');
+      setLoosePieces('1');
       setPrice(String(Math.round(numLiters * ratePerLiter)));
       requestAnimationFrame(() => nameInputRef.current?.focus());
     } catch (err) {
@@ -222,26 +261,33 @@ export const TehzabPage = React.memo(function TehzabPage() {
     setEditingId(sale.id);
     setEditName(sale.customerName);
     setEditLiters(String(sale.litersNumeric));
-    setEditPrice(String(sale.totalAmount));
+    setEditQuantity(String(sale.quantity || 1));
+    setEditPrice(String(sale.unitPrice));
   };
 
   const cancelEdit = () => {
     setEditingId(null);
     setEditName('');
     setEditLiters('');
+    setEditQuantity('1');
     setEditPrice('');
   };
 
   const saveEdit = async (sale: TehzabSale) => {
     const cleanName = editName.trim();
     const parsedLiters = Number(editLiters);
+    const parsedQuantity = Number(editQuantity);
     const parsedPrice = Number(editPrice);
     if (
       !cleanName ||
       !Number.isFinite(parsedLiters) ||
       parsedLiters <= 0 ||
+      !Number.isInteger(parsedQuantity) ||
+      parsedQuantity < 1 ||
       !Number.isFinite(parsedPrice) ||
-      parsedPrice < 0
+      parsedPrice < 0 ||
+      parsedPrice > 1000000 ||
+      parsedPrice * parsedQuantity > 100000000
     ) {
       return;
     }
@@ -250,8 +296,9 @@ export const TehzabPage = React.memo(function TehzabPage() {
       customerName: cleanName,
       litersLabel: `${parsedLiters}L`,
       litersNumeric: parsedLiters,
+      quantity: parsedQuantity,
       unitPrice: parsedPrice,
-      totalAmount: parsedPrice,
+      totalAmount: parsedPrice * parsedQuantity,
       notes: sale.notes,
     });
     cancelEdit();
@@ -312,7 +359,7 @@ export const TehzabPage = React.memo(function TehzabPage() {
                 Tehzab Quick Sale
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Select liter, enter name &amp; price — saves directly without printing
+                Choose pack size and quantity, then open the saved bill
               </p>
             </div>
           </div>
@@ -359,6 +406,68 @@ export const TehzabPage = React.memo(function TehzabPage() {
               </div>
             </div>
 
+            <div className="rounded-lg border border-emerald-100 bg-emerald-50/60 p-3 space-y-2.5">
+              {piecesPerCarton > 0 ? (
+                <>
+                  <p className="text-xs font-bold text-emerald-900">
+                    1 carton = {piecesPerCarton} pieces of {litersLabel}
+                  </p>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Cartons
+                      <input
+                        type="number"
+                        inputMode="numeric"
+                        min="0"
+                        step="1"
+                        value={cartons}
+                        onChange={(event) => {
+                          const nextCartons = event.target.value;
+                          setCartons(nextCartons);
+                          if (
+                            Number(nextCartons) > 0 &&
+                            Number(cartons) === 0 &&
+                            loosePieces === '1'
+                          ) {
+                            setLoosePieces('0');
+                          }
+                        }}
+                        className="mt-1 w-full h-10 px-3 text-sm font-mono-num border border-slate-300 rounded-lg bg-white"
+                      />
+                    </label>
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Loose pieces
+                      <input
+                        type="number"
+                        inputMode="numeric"
+                        min="0"
+                        step="1"
+                        value={loosePieces}
+                        onChange={(event) => setLoosePieces(event.target.value)}
+                        className="mt-1 w-full h-10 px-3 text-sm font-mono-num border border-slate-300 rounded-lg bg-white"
+                      />
+                    </label>
+                  </div>
+                </>
+              ) : (
+                <label className="block text-xs font-semibold text-slate-700">
+                  Quantity (pieces)
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min="0"
+                    step="1"
+                    value={loosePieces}
+                    onChange={(event) => setLoosePieces(event.target.value)}
+                    className="mt-1 w-full h-10 px-3 text-sm font-mono-num border border-slate-300 rounded-lg bg-white"
+                  />
+                </label>
+              )}
+              <p className="text-xs text-slate-700">
+                Total: <strong>{quantity} pieces</strong> · {(quantity * Number(litersNumeric || 0)).toFixed(1)}L
+              </p>
+            </div>
+
             {/* Step 2: Name (Strictly suggests ONLY from shop Inventory) */}
             <div>
               <label
@@ -381,10 +490,7 @@ export const TehzabPage = React.memo(function TehzabPage() {
                 onSelectItem={(item) => {
                   setItemName(item.batteryName);
                   const detectedLiters = extractLitersFromSpec(item.capacityAh);
-                  if (detectedLiters) {
-                    setLitersNumeric(String(detectedLiters));
-                    setLitersLabel(`${detectedLiters}L`);
-                  }
+                  if (detectedLiters) handleSelectLiter(`${detectedLiters}L`, detectedLiters);
                   if (item.sellingPrice > 0) {
                     setPrice(String(item.sellingPrice));
                   }
@@ -402,7 +508,7 @@ export const TehzabPage = React.memo(function TehzabPage() {
                 htmlFor="tehzab-price-input"
                 className="block text-xs font-bold text-slate-700 mb-1.5"
               >
-                Selling Price ({currency})
+                Unit Price per Piece ({currency})
               </label>
               <div className="relative">
                 <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-mono-num font-bold text-slate-500">
@@ -414,6 +520,7 @@ export const TehzabPage = React.memo(function TehzabPage() {
                   type="number"
                   inputMode="decimal"
                   min="0"
+                  max="1000000"
                   step="any"
                   value={price}
                   onChange={(e) => {
@@ -424,6 +531,12 @@ export const TehzabPage = React.memo(function TehzabPage() {
                   className="w-full h-11 pl-12 pr-3.5 text-base sm:text-sm font-mono-num font-bold text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-600"
                 />
               </div>
+              <p className="mt-1.5 text-xs text-slate-500">
+                Bill total:{' '}
+                <span className="font-bold text-slate-800">
+                  {formatCurrency((Number(price) || 0) * quantity, currency)}
+                </span>
+              </p>
             </div>
 
             {formError && (
@@ -438,12 +551,12 @@ export const TehzabPage = React.memo(function TehzabPage() {
               className="w-full h-11 inline-flex items-center justify-center gap-2 px-4 text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
             >
               <Plus className="w-4 h-4" />
-              {submitting ? 'Saving...' : 'Save Tehzab Sale'}
+              {submitting ? 'Saving...' : 'Save & Open Bill'}
             </button>
 
             <div className="flex items-center gap-2 text-[11px] text-slate-500 pt-1">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-              <span>Saves instantly to Dashboard &amp; cloud — no receipt print dialog.</span>
+              <span>After saving, print the receipt or share it on WhatsApp.</span>
             </div>
           </form>
         </section>
@@ -543,7 +656,7 @@ export const TehzabPage = React.memo(function TehzabPage() {
                       <th className="py-3 px-5">Date</th>
                       <th className="py-3 px-4">Name</th>
                       <th className="py-3 px-4">Liter</th>
-                      <th className="py-3 px-4 text-right">Price</th>
+                      <th className="py-3 px-4 text-right">Total / Unit Price</th>
                       <th className="py-3 px-5 text-right">Actions</th>
                     </tr>
                   </thead>
@@ -570,16 +683,28 @@ export const TehzabPage = React.memo(function TehzabPage() {
                           </td>
                           <td className="py-3 px-4 font-mono-num text-xs font-bold text-emerald-700 whitespace-nowrap">
                             {isEditing ? (
-                              <input
-                                type="number"
-                                step="0.1"
-                                min="0.1"
-                                value={editLiters}
-                                onChange={(e) => setEditLiters(e.target.value)}
-                                className="w-20 h-9 px-2 text-sm font-mono-num border border-emerald-300 rounded-md focus:outline-none focus:border-emerald-600"
-                              />
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min="0.1"
+                                  aria-label="Liters per piece"
+                                  value={editLiters}
+                                  onChange={(e) => setEditLiters(e.target.value)}
+                                  className="w-16 h-9 px-2 text-sm font-mono-num border border-emerald-300 rounded-md focus:outline-none focus:border-emerald-600"
+                                />
+                                <input
+                                  type="number"
+                                  min="1"
+                                  step="1"
+                                  aria-label="Quantity in pieces"
+                                  value={editQuantity}
+                                  onChange={(e) => setEditQuantity(e.target.value)}
+                                  className="w-16 h-9 px-2 text-sm font-mono-num border border-emerald-300 rounded-md focus:outline-none focus:border-emerald-600"
+                                />
+                              </div>
                             ) : (
-                              sale.litersLabel
+                              `${sale.litersLabel} × ${sale.quantity || 1} pcs`
                             )}
                           </td>
                           <td className="py-3 px-4 font-mono-num font-bold text-slate-950 text-right whitespace-nowrap">
@@ -590,6 +715,7 @@ export const TehzabPage = React.memo(function TehzabPage() {
                                 step="any"
                                 value={editPrice}
                                 onChange={(e) => setEditPrice(e.target.value)}
+                                aria-label="Unit price per piece"
                                 className="w-28 h-9 px-2.5 text-sm text-right font-mono-num border border-emerald-300 rounded-md focus:outline-none focus:border-emerald-600"
                               />
                             ) : (
@@ -634,6 +760,14 @@ export const TehzabPage = React.memo(function TehzabPage() {
                               </div>
                             ) : (
                               <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveReceipt({ kind: 'tehzab', data: sale }, false)}
+                                  aria-label={`Open bill for ${sale.customerName}`}
+                                  className="p-1.5 text-slate-500 hover:text-emerald-700 hover:bg-emerald-50 rounded-md cursor-pointer"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => startEdit(sale)}
@@ -692,12 +826,22 @@ export const TehzabPage = React.memo(function TehzabPage() {
                             />
                             <input
                               type="number"
+                              inputMode="numeric"
+                              min="1"
+                              step="1"
+                              aria-label="Quantity in pieces"
+                              value={editQuantity}
+                              onChange={(e) => setEditQuantity(e.target.value)}
+                              className="w-full h-11 px-3 text-base font-mono-num border border-emerald-300 rounded-lg"
+                            />
+                            <input
+                              type="number"
                               inputMode="decimal"
                               min="0"
                               step="any"
                               value={editPrice}
                               onChange={(e) => setEditPrice(e.target.value)}
-                              placeholder="Price"
+                              placeholder="Unit price"
                               className="w-full h-11 px-3 text-base font-mono-num border border-emerald-300 rounded-lg"
                             />
                           </div>
@@ -728,6 +872,7 @@ export const TehzabPage = React.memo(function TehzabPage() {
                               <p className="text-xs text-slate-500 font-mono-num flex items-center gap-1.5 mt-0.5">
                                 <span className="font-bold text-emerald-700">
                                   {sale.litersLabel}
+                                  {' × '}{sale.quantity || 1} pcs
                                 </span>
                                 <span className="text-slate-300">·</span>
                                 <Calendar className="w-3 h-3" />
@@ -741,6 +886,14 @@ export const TehzabPage = React.memo(function TehzabPage() {
                           <div className="flex items-center justify-end gap-2 pt-1">
                             {isConfirmingDelete ? (
                               <>
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveReceipt({ kind: 'tehzab', data: sale }, false)}
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 rounded-lg cursor-pointer"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  Bill
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => void handleDelete(sale.id)}

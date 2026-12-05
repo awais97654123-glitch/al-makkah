@@ -34,6 +34,7 @@ import {
 import { useActivityLogs, useShop, useToasts } from '../context/ShopContext';
 import type { NavPage, ShopActivityLog } from '../types/pos';
 import { resolveReceiptShopName } from '../utils/qrBill';
+import { isChargingTicketDelivered } from '../utils/charging';
 import { ShopBrandLogo } from './ShopBrandLogo';
 import { OfflineIndicator } from './PWAInstallButton';
 
@@ -511,7 +512,7 @@ export const Layout = React.memo(function Layout({
   const uidKey = user?.uid || shopProfile?.ownerId || '';
 
   const activeChargingCount = useMemo(
-    () => chargingTickets.filter((t) => t.status !== 'delivered').length,
+    () => chargingTickets.filter((t) => !isChargingTicketDelivered(t)).length,
     [chargingTickets]
   );
   const lowStockCount = useMemo(

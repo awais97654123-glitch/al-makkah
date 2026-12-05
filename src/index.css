@@ -109,8 +109,6 @@
     color: #000000;
     box-sizing: border-box;
     contain: layout style;
-    text-rendering: geometricPrecision;
-    -webkit-font-smoothing: none;
   }
 
   #thermal-print-portal.thermal-58mm {
@@ -123,15 +121,19 @@
     padding: 2.5mm 4mm 4mm 4mm;
   }
 
+  #thermal-print-portal.thermal-88mm {
+    width: 88mm;
+    padding: 2.5mm 4mm 4mm 4mm;
+  }
+
   #thermal-print-portal.thermal-large {
-    width: 192mm;
-    padding: 5.5mm 8mm;
-    border: 2px solid #000000;
+    width: 185mm;
+    padding: 8mm 10mm;
   }
 }
 
-/* Dedicated Continuous Roll Thermal (58mm / 80mm) & Classic A4 Print Styles.
-   The exact @page dimensions (58mm <H>mm, 80mm <H>mm, or A4 portrait) are dynamically injected
+/* Dedicated Continuous Roll Thermal (58mm / 80mm / 88mm) & Classic A4 Print Styles.
+   The exact @page dimensions (58mm <H>mm, 80mm <H>mm, 88mm <H>mm, or A4 portrait) are dynamically injected
    by ReceiptModal into <style id="al-makka-print-page-style"> based on real content height. */
 @media print {
   @page {
@@ -197,15 +199,22 @@
     border: none !important;
   }
 
-  /* Full A4 / Large Classic Commercial Invoice Layout (locked cleanly to 1 page) */
+  /* 88mm Continuous Roll Thermal Printer (80mm printable head area centered in 88mm roll) */
+  #thermal-print-portal.thermal-88mm {
+    width: 88mm !important;
+    max-width: 88mm !important;
+    margin: 0 !important;
+    padding: 2.5mm 4mm 4mm 4mm !important;
+    border: none !important;
+  }
+
+  /* Full A4 / Large Classic Commercial Invoice Layout (zero height clipping) */
   #thermal-print-portal.thermal-large {
     width: 100% !important;
-    max-width: 192mm !important;
+    max-width: 185mm !important;
     margin: 0 auto !important;
-    padding: 5.5mm 8mm !important;
+    padding: 8mm 10mm !important;
     border: 2px solid #000000 !important;
-    break-inside: avoid !important;
-    page-break-inside: avoid !important;
   }
 
   #thermal-print-portal * {
@@ -292,14 +301,12 @@
     shape-rendering: crispEdges !important;
   }
 
-  /* Dedicated Complete History & Dashboard Profit Statement Print Portals (A4 ledger) */
-  body:has(#history-statement-print-portal) #root,
-  body:has(#dashboard-statement-print-portal) #root {
+  /* Dedicated Complete History & Profit Statement Print Portal (A4 multi-page ledger) */
+  body:has(#history-statement-print-portal) #root {
     display: none !important;
   }
 
-  #history-statement-print-portal,
-  #dashboard-statement-print-portal {
+  #history-statement-print-portal {
     display: block !important;
     position: static !important;
     left: auto !important;
@@ -312,27 +319,22 @@
     box-sizing: border-box !important;
   }
 
-  #history-statement-print-portal *,
-  #dashboard-statement-print-portal * {
+  #history-statement-print-portal * {
     color: #000000 !important;
     box-shadow: none !important;
   }
 
-  #history-statement-print-portal table,
-  #dashboard-statement-print-portal table {
+  #history-statement-print-portal table {
     width: 100% !important;
     border-collapse: collapse !important;
   }
 
-  #history-statement-print-portal thead,
-  #dashboard-statement-print-portal thead {
+  #history-statement-print-portal thead {
     display: table-header-group !important;
   }
 
   #history-statement-print-portal tr,
-  #history-statement-print-portal .statement-keep-together,
-  #dashboard-statement-print-portal tr,
-  #dashboard-statement-print-portal .statement-keep-together {
+  #history-statement-print-portal .statement-keep-together {
     break-inside: avoid !important;
     page-break-inside: avoid !important;
   }
@@ -344,8 +346,7 @@
 
 @media screen {
   #barcode-sheet-print-portal,
-  #history-statement-print-portal,
-  #dashboard-statement-print-portal {
+  #history-statement-print-portal {
     position: fixed;
     left: -10000px;
     top: 0;

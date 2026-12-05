@@ -16,11 +16,8 @@ import {
 import {
   collection,
   doc,
+  FieldPath,
   getDoc,
-  getDocFromServer,
-  getDocs,
-  getDocsFromServer,
-  limit,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -31,11 +28,21 @@ import {
   writeBatch,
   Timestamp,
 } from 'firebase/firestore';
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
+import {
+  auth,
+  db,
+  flushPendingFirestoreWrites,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+  purgeFirestoreLocalCache,
+  reconnectFirestoreNetwork,
+} from '../firebase';
 import type {
   ShopProfile,
   InventoryItem,
   BatterySale,
+  ChargingBatteryItem,
   ChargingTicket,
   BatteryReturn,
   TehzabSale,
@@ -61,6 +68,7 @@ import {
   ensureValidDate,
   generateDocId,
   generateReceiptNo,
+  getTerminalReceiptNo,
   getTodayDateString,
   sanitizeBarcodeCode,
   sanitizeId,
@@ -68,6 +76,11 @@ import {
 } from '../utils/validation';
 import { extractReceiptNoFromScan } from '../utils/qrBill';
 import { findMatchingInventoryItem } from '../utils/profit';
+import {
+  getChargingHandoverSummary,
+  getChargingTicketPaymentStatus,
+  resolveChargingBatteries,
+} from '../utils/charging';
 import { installGlobalErrorCapture, logIncident } from '../utils/diagnostics';
 import {
   ALL_RESTORE_SCOPE,
@@ -147,14 +160,9 @@ const PENDING_SIGNUP_STORAGE_KEY = 'al_makka_pending_signup';
 const LEGACY_WARM_CACHE_KEY = 'al_makka_pos_warm_v1';
 const WARM_CACHE_PREFIX = 'al_makka_pos_warm_v2_';
 const LAST_UID_KEY = 'al_makka_last_uid';
-const INSTANT_PRINT_STORAGE_KEY = 'al_makka_instant_print_on_save';
-
+// Auto-print is disabled globally — saving a bill opens the Bill Screen with Print & WhatsApp buttons.
 function shouldAutoPrintNewBill(): boolean {
-  try {
-    return localStorage.getItem(INSTANT_PRINT_STORAGE_KEY) === 'true';
-  } catch {
-    return false;
-  }
+  return false;
 }
 
 function getWarmCacheKeyForUid(uid: string): string {
@@ -180,59 +188,13 @@ function readWarmCache(): WarmCacheSnapshot | null {
     const raw = localStorage.getItem(getWarmCacheKeyForUid(lastUid));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as WarmCacheSnapshot;
-    if (!parsed || parsed.uid !== lastUid || !parsed.shopProfile) {
+    if (!parsed || parsed.uid !== lastUid || !parsed.shopProfile || parsed.shopProfile.ownerId !== lastUid) {
       return null;
     }
-    const normalizedProfile: ShopProfile = {
-      ...parsed.shopProfile,
-      ownerId: parsed.shopProfile.ownerId || lastUid,
-    };
-    if (normalizedProfile.ownerId !== lastUid) {
-      return null;
-    }
-    return {
-      ...parsed,
-      shopProfile: normalizedProfile,
-    };
+    return parsed;
   } catch {
     return null;
   }
-}
-
-type ReceiptPrefix = 'AMB' | 'CHG' | 'POS' | 'RET' | 'TZB' | 'WRN';
-
-function sanitizeReceiptNo(raw: unknown, prefix: ReceiptPrefix): string {
-  const cleaned = sanitizeId(typeof raw === 'string' ? raw : '').slice(0, FIELD_LIMITS.receiptNo);
-  return cleaned || generateReceiptNo(prefix);
-}
-
-const DEFAULT_RECEIPT_FOOTER_TEXT =
-  'We have no other branch. New and second-hand battery & solar system repair work is done satisfactorily. Solar system installation is available.';
-
-function buildDefaultShopProfilePayload(
-  activeUser: User,
-  pending?: Partial<PendingSignupMeta> | null
-) {
-  const emailFallbackName = activeUser.email ? activeUser.email.split('@')[0] : '';
-  return {
-    ownerId: activeUser.uid,
-    shopName:
-      sanitizeText(pending?.shopName || 'Al-Makkah Battery & Solar System', FIELD_LIMITS.shopName) ||
-      'Al-Makkah Battery & Solar System',
-    username:
-      sanitizeText(
-        pending?.username || activeUser.displayName || emailFallbackName || 'Shop Owner',
-        FIELD_LIMITS.username
-      ) || 'Shop Owner',
-    email: sanitizeText(activeUser.email || 'owner@almakkabattery.com', FIELD_LIMITS.email),
-    phone: sanitizeText(pending?.phone || '', FIELD_LIMITS.phone),
-    address: sanitizeText(pending?.address || '', FIELD_LIMITS.address),
-    currency: 'Rs.',
-    receiptFooter: DEFAULT_RECEIPT_FOOTER_TEXT,
-    defaultTehzabRatePerLiter: 120,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
 }
 
 function writeWarmCache(snapshot: WarmCacheSnapshot | null) {
@@ -273,9 +235,6 @@ interface ShopContextValue {
   profileLoading: boolean;
   dataLoading: boolean;
   shopProfile: ShopProfile | null;
-  lastCloudSyncAt: string;
-  ensureShopProfileReady: () => Promise<string>;
-  syncNowFromCloud: () => Promise<{ ok: boolean; syncedDocs: number; error?: string }>;
   inventory: InventoryItem[];
   sales: BatterySale[];
   chargingTickets: ChargingTicket[];
@@ -414,6 +373,8 @@ interface ShopContextValue {
     mobileNumber: string;
     batteryName: string;
     voltage: string;
+    serialNumber?: string;
+    batteries?: ChargingBatteryItem[];
     amount: number;
     paymentStatus: PaymentStatus;
     paidCash?: number;
@@ -422,7 +383,11 @@ interface ShopContextValue {
     notes: string;
   }) => Promise<ChargingTicket>;
   markChargingReady: (id: string) => Promise<void>;
-  deliverChargingTicket: (id: string) => Promise<void>;
+  deliverChargingTicket: (
+    id: string,
+    batteryId?: string,
+    batteryPaymentStatus?: PaymentStatus
+  ) => Promise<void>;
   updateChargingPayment: (
     id: string,
     paymentStatus: PaymentStatus,
@@ -469,6 +434,7 @@ interface ShopContextValue {
       customerName: string;
       litersLabel: string;
       litersNumeric: number;
+      quantity: number;
       unitPrice: number;
       totalAmount: number;
       notes?: string;
@@ -476,10 +442,11 @@ interface ShopContextValue {
   ) => Promise<void>;
   updateTehzabSaleNotes: (id: string, notes: string) => Promise<void>;
   deleteTehzabSale: (id: string) => Promise<void>;
-  // Terminal Sales (Fast Entry — No Receipt Printing)
+  // Terminal Sales
   createTerminalSale: (input: {
     terminalName: string;
     price: number;
+    quantity: number;
     saleDate?: string;
   }) => Promise<TerminalSale>;
   updateTerminalSale: (
@@ -487,6 +454,7 @@ interface ShopContextValue {
     input: {
       terminalName: string;
       price: number;
+      quantity: number;
       saleDate?: string;
     }
   ) => Promise<void>;
@@ -682,7 +650,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const [autoPrintReceipt, setAutoPrintReceipt] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [fatalError, setFatalError] = useState<Error | null>(null);
-  const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string>('');
 
   // Automated Firestore Backup state & per-UID Vault history
   const [autoBackupConfig, setAutoBackupConfig] = useState<AutoBackupConfig>(
@@ -802,21 +769,50 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
-  // Install global uncaught runtime error capture & auto-refresh auth token when network recovers
+  // Install global uncaught runtime error capture & auto-reconnect Firestore + refresh auth token
+  // on network recovery and mobile PWA foreground resume (visibilitychange / pageshow)
   useEffect(() => {
     installGlobalErrorCapture(() => auth.currentUser?.uid ?? null);
 
-    const handleOnlineRecovery = () => {
+    let lastReconnectTs = 0;
+    const handleSyncResume = (forceTokenRefresh = false) => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const now = Date.now();
+      if (!forceTokenRefresh && now - lastReconnectTs < 4000) return;
+      lastReconnectTs = now;
+
+      void reconnectFirestoreNetwork()
+        .then(() => flushPendingFirestoreWrites(5000))
+        .catch((error) => {
+          console.warn('Firestore network recovery failed; writes will retry on reconnect.', error);
+        });
+
       if (auth.currentUser) {
-        void auth.currentUser.getIdToken(true).catch(() => {
+        void auth.currentUser.getIdToken(forceTokenRefresh).catch(() => {
           // Silently retry on next Firestore call
         });
       }
     };
 
+    const handleOnlineRecovery = () => handleSyncResume(true);
+    const handleVisibilityRecovery = () => {
+      if (document.visibilityState === 'visible') {
+        handleSyncResume(false);
+      }
+    };
+    const handlePageShow = (ev: PageTransitionEvent) => {
+      if (ev.persisted) {
+        handleSyncResume(true);
+      }
+    };
+
     window.addEventListener('online', handleOnlineRecovery);
+    document.addEventListener('visibilitychange', handleVisibilityRecovery);
+    window.addEventListener('pageshow', handlePageShow);
     return () => {
       window.removeEventListener('online', handleOnlineRecovery);
+      document.removeEventListener('visibilitychange', handleVisibilityRecovery);
+      window.removeEventListener('pageshow', handlePageShow);
     };
   }, []);
 
@@ -955,198 +951,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     return () => unsub();
   }, []);
 
-  const normalizeShopProfile = useCallback((raw: Partial<ShopProfile> | null | undefined, uid: string): ShopProfile | null => {
-    if (!raw || typeof raw !== 'object') return null;
-    return {
-      ...raw,
-      ownerId: raw.ownerId || uid,
-      shopName: raw.shopName || 'Al-Makkah Battery & Solar System',
-      username: raw.username || 'Shop Owner',
-      email: raw.email || '',
-      phone: raw.phone || '',
-      address: raw.address || '',
-      currency: raw.currency || 'Rs.',
-      receiptFooter: raw.receiptFooter || DEFAULT_RECEIPT_FOOTER_TEXT,
-      defaultTehzabRatePerLiter:
-        typeof raw.defaultTehzabRatePerLiter === 'number' && Number.isFinite(raw.defaultTehzabRatePerLiter)
-          ? raw.defaultTehzabRatePerLiter
-          : 120,
-    } as ShopProfile;
-  }, []);
-
-  const ensureShopProfileReady = useCallback(async (): Promise<string> => {
-    await auth.authStateReady();
-    const activeUser = auth.currentUser;
-    if (!activeUser) {
-      throw new Error('Please sign in first to continue.');
-    }
-    if (!activeUser.emailVerified) {
-      throw new Error('Please verify your email address before connecting or syncing.');
-    }
-    const uid = activeUser.uid;
-    const profileRef = doc(db, 'shops', uid);
-
-    try {
-      const serverSnap = await getDocFromServer(profileRef);
-      if (serverSnap.exists()) {
-        const normalized = normalizeShopProfile(serverSnap.data() as Partial<ShopProfile>, uid);
-        if (normalized) {
-          setShopProfile(normalized);
-          return uid;
-        }
-      }
-    } catch {
-      const cachedSnap = await getDoc(profileRef).catch(() => null);
-      if (cachedSnap?.exists()) {
-        const normalized = normalizeShopProfile(cachedSnap.data() as Partial<ShopProfile>, uid);
-        if (normalized) {
-          setShopProfile(normalized);
-          return uid;
-        }
-      }
-    }
-
-    const rawPending = localStorage.getItem(PENDING_SIGNUP_STORAGE_KEY);
-    let pending: PendingSignupMeta | null = null;
-    if (rawPending) {
-      try {
-        const parsed = JSON.parse(rawPending) as PendingSignupMeta & { uid?: string };
-        if (!parsed.uid || parsed.uid === uid) {
-          pending = parsed;
-        }
-      } catch {
-        // Ignore malformed pending signup data
-      }
-    }
-
-    const payload = buildDefaultShopProfilePayload(activeUser, pending);
-    await setDoc(profileRef, payload);
-    localStorage.removeItem(PENDING_SIGNUP_STORAGE_KEY);
-    setShopProfile({
-      ...payload,
-      createdAt: Timestamp.now(),
-      updatedAt: Timestamp.now(),
-    });
-    return uid;
-  }, [normalizeShopProfile]);
-
-  const syncNowFromCloud = useCallback(async (): Promise<{
-    ok: boolean;
-    syncedDocs: number;
-    error?: string;
-  }> => {
-    try {
-      const uid = await ensureShopProfileReady();
-      const mapDocs = <T extends { id: string }>(snap: { docs: { id: string; data: () => unknown }[] }) =>
-        snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<T, 'id'>) })) as T[];
-
-      const fetchCollection = async <T extends { id: string }>(path: string): Promise<T[]> => {
-        const q = query(collection(db, path), where('ownerId', '==', uid));
-        try {
-          return mapDocs<T>(await getDocsFromServer(q));
-        } catch {
-          return mapDocs<T>(await getDocs(q));
-        }
-      };
-
-      const profileRef = doc(db, 'shops', uid);
-      const [
-        profileSnap,
-        invDocs,
-        salesDocs,
-        chgDocs,
-        retDocs,
-        tzbDocs,
-        termDocs,
-        expDocs,
-        claimDocs,
-        barcodeDocs,
-        combinedDocs,
-        logDocs,
-      ] = await Promise.all([
-        getDocFromServer(profileRef).catch(() => getDoc(profileRef)),
-        fetchCollection<InventoryItem>(`shops/${uid}/inventory`),
-        fetchCollection<BatterySale>(`shops/${uid}/sales`),
-        fetchCollection<ChargingTicket>(`shops/${uid}/charging`),
-        fetchCollection<BatteryReturn>(`shops/${uid}/returns`),
-        fetchCollection<TehzabSale>(`shops/${uid}/tehzabSales`),
-        fetchCollection<TerminalSale>(`shops/${uid}/terminalSales`),
-        fetchCollection<ShopExpense>(`shops/${uid}/expenses`),
-        fetchCollection<WarrantyClaim>(`shops/${uid}/warrantyClaims`),
-        fetchCollection<ShopBarcodeItem>(`shops/${uid}/barcodeItems`),
-        fetchCollection<CombinedBill>(`shops/${uid}/combinedBills`),
-        fetchCollection<ShopActivityLog>(`shops/${uid}/activityLogs`).catch(() => [] as ShopActivityLog[]),
-      ]);
-
-      const nextProfile = profileSnap.exists()
-        ? normalizeShopProfile(profileSnap.data() as Partial<ShopProfile>, uid)
-        : shopProfileRef.current;
-
-      const sortedInv = sortByCreatedAtDesc(invDocs);
-      const sortedSales = sortByCreatedAtDesc(salesDocs);
-      const sortedChg = sortByCreatedAtDesc(chgDocs);
-      const sortedRet = sortByCreatedAtDesc(retDocs);
-      const sortedTzb = sortByCreatedAtDesc(tzbDocs);
-      const sortedTerm = sortByCreatedAtDesc(termDocs);
-      const sortedExp = sortByCreatedAtDesc(expDocs);
-      const sortedClaims = sortByCreatedAtDesc(claimDocs);
-      const sortedBarcodes = sortByCreatedAtDesc(barcodeDocs);
-      const sortedCombined = sortByCreatedAtDesc(combinedDocs);
-
-      if (nextProfile) setShopProfile(nextProfile);
-      setInventory(sortedInv);
-      setSales(sortedSales);
-      setChargingTickets(sortedChg);
-      setReturns(sortedRet);
-      setTehzabSales(sortedTzb);
-      setTerminalSales(sortedTerm);
-      setExpenses(sortedExp);
-      setWarrantyClaims(sortedClaims);
-      setBarcodeItems(sortedBarcodes);
-      setCombinedBills(sortedCombined);
-      setActivityLogs(sortByCreatedAtDesc(logDocs).slice(0, 150));
-
-      const syncedAt = new Date().toISOString();
-      setLastCloudSyncAt(syncedAt);
-
-      if (nextProfile) {
-        const snap: WarmCacheSnapshot = {
-          uid,
-          shopProfile: nextProfile,
-          inventory: sortedInv.slice(0, WARM_CACHE_MAX_ITEMS),
-          sales: sortedSales.slice(0, WARM_CACHE_MAX_ITEMS),
-          chargingTickets: sortedChg.slice(0, WARM_CACHE_MAX_ITEMS),
-          returns: sortedRet.slice(0, WARM_CACHE_MAX_ITEMS),
-          tehzabSales: sortedTzb.slice(0, WARM_CACHE_MAX_ITEMS),
-          terminalSales: sortedTerm.slice(0, WARM_CACHE_MAX_ITEMS),
-          expenses: sortedExp.slice(0, WARM_CACHE_MAX_ITEMS),
-          warrantyClaims: sortedClaims.slice(0, WARM_CACHE_MAX_ITEMS),
-          barcodeItems: sortedBarcodes.slice(0, WARM_CACHE_MAX_ITEMS),
-          combinedBills: sortedCombined.slice(0, WARM_CACHE_MAX_ITEMS),
-        };
-        writeWarmCache(snap);
-        saveRollingRecoverySnapshot(uid, snap);
-      }
-
-      const syncedDocs =
-        sortedInv.length +
-        sortedSales.length +
-        sortedChg.length +
-        sortedRet.length +
-        sortedTzb.length +
-        sortedTerm.length +
-        sortedExp.length +
-        sortedClaims.length +
-        sortedBarcodes.length +
-        sortedCombined.length;
-
-      return { ok: true, syncedDocs };
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Cloud sync failed.';
-      return { ok: false, syncedDocs: 0, error: msg };
-    }
-  }, [ensureShopProfileReady, normalizeShopProfile]);
-
   // 2. Load shop profile when user is authenticated & verified (non-blocking if already warm)
   useEffect(() => {
     if (!user || !user.emailVerified) {
@@ -1164,32 +968,34 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const profilePath = `shops/${user.uid}`;
     const profileRef = doc(db, 'shops', user.uid);
 
-    const hasExistingSubcollectionData = async (): Promise<boolean> => {
-      const probeCollections = ['sales', 'inventory', 'combinedBills', 'charging', 'tehzabSales'];
-      for (const colName of probeCollections) {
-        try {
-          const q = query(collection(db, `shops/${user.uid}/${colName}`), where('ownerId', '==', user.uid), limit(1));
-          const res = await getDocsFromServer(q).catch(() => getDocs(q));
-          if (!res.empty) return true;
-        } catch {
-          // Probe continues to next collection
-        }
-      }
-      return false;
-    };
-
     const handleMissingProfile = async () => {
       const rawPending = localStorage.getItem(PENDING_SIGNUP_STORAGE_KEY);
       if (rawPending) {
         try {
           const parsed = JSON.parse(rawPending) as PendingSignupMeta & { uid?: string };
           if (!parsed.uid || parsed.uid === user.uid) {
-            const newProfile = buildDefaultShopProfilePayload(user, parsed);
+            const newProfile = {
+              ownerId: user.uid,
+              shopName:
+                sanitizeText(parsed.shopName || 'Al Makka Battery', FIELD_LIMITS.shopName) ||
+                'Al Makka Battery',
+              username:
+                sanitizeText(parsed.username || user.displayName || 'Shop Owner', FIELD_LIMITS.username) ||
+                'Shop Owner',
+              email: sanitizeText(user.email || '', FIELD_LIMITS.email),
+              phone: sanitizeText(parsed.phone || '', FIELD_LIMITS.phone),
+              address: sanitizeText(parsed.address || '', FIELD_LIMITS.address),
+              currency: 'Rs.',
+              receiptFooter: 'Warranty valid with original receipt only. Thank you for visiting!',
+              defaultTehzabRatePerLiter: 120,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            };
             await setDoc(profileRef, newProfile);
             localStorage.removeItem(PENDING_SIGNUP_STORAGE_KEY);
-            const fresh = await getDocFromServer(profileRef).catch(() => getDoc(profileRef));
+            const fresh = await getDoc(profileRef);
             if (!cancelled && fresh.exists()) {
-              setShopProfile(normalizeShopProfile(fresh.data() as Partial<ShopProfile>, user.uid));
+              setShopProfile(fresh.data() as ShopProfile);
             }
             if (!cancelled) setProfileLoading(false);
             return;
@@ -1198,46 +1004,15 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           localStorage.removeItem(PENDING_SIGNUP_STORAGE_KEY);
         }
       }
-
-      // If previous POS records already exist in Firebase under this UID, auto-provision the
-      // root shop profile document so historical data loads immediately instead of staying hidden.
-      const existingDataFound = await hasExistingSubcollectionData();
-      if (existingDataFound && !cancelled) {
-        try {
-          const recoveredProfile = buildDefaultShopProfilePayload(user);
-          await setDoc(profileRef, recoveredProfile);
-          const fresh = await getDocFromServer(profileRef).catch(() => getDoc(profileRef));
-          if (!cancelled && fresh.exists()) {
-            setShopProfile(normalizeShopProfile(fresh.data() as Partial<ShopProfile>, user.uid));
-          } else if (!cancelled) {
-            setShopProfile({
-              ...recoveredProfile,
-              createdAt: Timestamp.now(),
-              updatedAt: Timestamp.now(),
-            });
-          }
-          if (!cancelled) setProfileLoading(false);
-          return;
-        } catch {
-          // Fall through if unable to create right now
-        }
-      }
-
       if (!cancelled) setShopProfile(null);
     };
 
     const loadOrAutoCreateProfile = async () => {
       try {
-        let snap;
-        try {
-          snap = await getDocFromServer(profileRef);
-        } catch {
-          snap = await getDoc(profileRef);
-        }
+        const snap = await getDoc(profileRef);
         if (cancelled) return;
         if (snap.exists()) {
-          setShopProfile(normalizeShopProfile(snap.data() as Partial<ShopProfile>, user.uid));
-          setLastCloudSyncAt(new Date().toISOString());
+          setShopProfile(snap.data() as ShopProfile);
         } else {
           await handleMissingProfile();
         }
@@ -1252,12 +1027,14 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           msg.includes('failed to fetch');
 
         if (isOfflineError) {
+          // Attach a resilient live listener so the profile loads automatically as soon as
+          // Firestore connects (or from IndexedDB cache), without throwing an offline crash.
           fallbackUnsub = onSnapshot(
             profileRef,
             (snap) => {
               if (cancelled) return;
               if (snap.exists()) {
-                setShopProfile(normalizeShopProfile(snap.data() as Partial<ShopProfile>, user.uid));
+                setShopProfile(snap.data() as ShopProfile);
                 setProfileLoading(false);
                 if (fallbackUnsub) {
                   fallbackUnsub();
@@ -1298,34 +1075,17 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         fallbackUnsub();
       }
     };
-  }, [user, authRefreshTick, captureFirestoreError, normalizeShopProfile]);
+  }, [user, authRefreshTick, captureFirestoreError]);
 
   // 3. Real-time Firestore subscriptions (served instantly from IndexedDB persistent cache + live sync)
   useEffect(() => {
-    const effectiveOwnerId = shopProfile?.ownerId || user?.uid;
-    if (!user || !user.emailVerified || !shopProfile || effectiveOwnerId !== user.uid) {
+    if (!user || !user.emailVerified || !shopProfile || shopProfile.ownerId !== user.uid) {
       setDataLoading(false);
       return;
     }
 
+    setDataLoading(false);
     const uid = user.uid;
-    const hasWarm = Boolean(initialWarm && initialWarm.uid === uid);
-    if (!hasWarm) {
-      setDataLoading(true);
-    }
-    const hydratedSet = new Set<string>();
-    const markHydrated = (key: string, fromCache: boolean) => {
-      hydratedSet.add(key);
-      if (hydratedSet.size >= 4) {
-        setDataLoading(false);
-      }
-      if (!fromCache) {
-        setLastCloudSyncAt(new Date().toISOString());
-      }
-    };
-    const dataLoadingCapTimer = window.setTimeout(() => {
-      setDataLoading(false);
-    }, 2500);
 
     const invPath = `shops/${uid}/inventory`;
     const salesPath = `shops/${uid}/sales`;
@@ -1343,7 +1103,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       doc(db, 'shops', uid),
       (snap) => {
         if (snap.exists()) {
-          setShopProfile(normalizeShopProfile(snap.data() as Partial<ShopProfile>, uid));
+          setShopProfile(snap.data() as ShopProfile);
         }
       },
       (error) => captureFirestoreError(error, OperationType.GET, `shops/${uid}`)
@@ -1357,7 +1117,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<InventoryItem, 'id'>),
         }));
         setInventory(sortByCreatedAtDesc(items));
-        markHydrated('inventory', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, invPath)
     );
@@ -1370,7 +1129,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<BatterySale, 'id'>),
         }));
         setSales(sortByCreatedAtDesc(items));
-        markHydrated('sales', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, salesPath)
     );
@@ -1383,7 +1141,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<ChargingTicket, 'id'>),
         }));
         setChargingTickets(sortByCreatedAtDesc(items));
-        markHydrated('charging', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, chgPath)
     );
@@ -1396,7 +1153,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<BatteryReturn, 'id'>),
         }));
         setReturns(sortByCreatedAtDesc(items));
-        markHydrated('returns', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, retPath)
     );
@@ -1409,7 +1165,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<TehzabSale, 'id'>),
         }));
         setTehzabSales(sortByCreatedAtDesc(items));
-        markHydrated('tehzabSales', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, tzbPath)
     );
@@ -1417,12 +1172,25 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const unsubTerm = onSnapshot(
       query(collection(db, termPath), where('ownerId', '==', uid)),
       (snapshot) => {
-        const items = snapshot.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<TerminalSale, 'id'>),
-        }));
+        const items = snapshot.docs.map((d) => {
+          const data = d.data() as Partial<TerminalSale>;
+          const quantity = Math.max(1, Math.round(Number(data.quantity) || 1));
+          return {
+            id: d.id,
+            ...data,
+            ownerId: data.ownerId || uid,
+            saleDate: data.saleDate || getTodayDateString(),
+            terminalName: data.terminalName || 'Terminal',
+            price: Number(data.price) || Number(data.unitPrice) * quantity || 0,
+            receiptNo: data.receiptNo || getTerminalReceiptNo({ id: d.id }),
+            quantity,
+            unitPrice: Number(data.unitPrice) || Number(data.price) / quantity || 0,
+            customerName: data.customerName || 'Walk-in Customer',
+            mobileNumber: data.mobileNumber || '',
+            notes: data.notes || '',
+          };
+        });
         setTerminalSales(sortByCreatedAtDesc(items));
-        markHydrated('terminalSales', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, termPath)
     );
@@ -1435,7 +1203,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<ShopExpense, 'id'>),
         }));
         setExpenses(sortByCreatedAtDesc(items));
-        markHydrated('expenses', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, expPath)
     );
@@ -1448,7 +1215,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<WarrantyClaim, 'id'>),
         }));
         setWarrantyClaims(sortByCreatedAtDesc(items));
-        markHydrated('warrantyClaims', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, claimsPath)
     );
@@ -1461,7 +1227,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<ShopBarcodeItem, 'id'>),
         }));
         setBarcodeItems(sortByCreatedAtDesc(items));
-        markHydrated('barcodeItems', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, barcodesPath)
     );
@@ -1474,7 +1239,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           ...(d.data() as Omit<CombinedBill, 'id'>),
         }));
         setCombinedBills(sortByCreatedAtDesc(items));
-        markHydrated('combinedBills', snapshot.metadata.fromCache);
       },
       (error) => captureFirestoreError(error, OperationType.LIST, combinedPath)
     );
@@ -1491,24 +1255,11 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           }));
           setActivityLogs(sortByCreatedAtDesc(items).slice(0, 150));
         },
-        (error) => {
-          // Non-fatal: audit log access must never block core POS workspace operations
-          logIncident(
-            {
-              severity: 'warning',
-              source: 'firestore',
-              operation: OperationType.LIST,
-              path: logsPath,
-              message: error instanceof Error ? error.message : String(error),
-            },
-            uid
-          );
-        }
+        (error) => captureFirestoreError(error, OperationType.LIST, logsPath)
       );
     }, 350);
 
     return () => {
-      window.clearTimeout(dataLoadingCapTimer);
       window.clearTimeout(logsTimer);
       unsubProfile();
       unsubInv();
@@ -1523,7 +1274,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       unsubCombined();
       unsubLogs?.();
     };
-  }, [user, shopProfile?.ownerId, authRefreshTick, captureFirestoreError, normalizeShopProfile]);
+  }, [user, shopProfile?.ownerId, authRefreshTick, captureFirestoreError]);
 
   // =========================================================================
   // Tamper-Proof Activity Notification Logger (Append-Only — Non-Deletable)
@@ -2156,15 +1907,78 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       chgPaymentSplit.paidScrap = clampNumber(Number(input.paidScrap), 0, 100000000);
     }
 
+    const sanitizedBatteries: ChargingBatteryItem[] = Array.isArray(input.batteries)
+      ? input.batteries
+          .slice(0, 20)
+          .map((item, index) => ({
+            id: `${id}_b${index + 1}`,
+            batteryName:
+              sanitizeText(item.batteryName || 'Battery', FIELD_LIMITS.batteryName) || 'Battery',
+            voltage:
+              sanitizeText(item.voltage || '150 Ah', FIELD_LIMITS.chargingVoltage) || '150 Ah',
+            serialNumber: sanitizeText(item.serialNumber || '', FIELD_LIMITS.serialNumber),
+            amount: clampNumber(Number(item.amount) || 0, 0, 1000000),
+          }))
+          .filter((item) => item.batteryName.length > 0)
+      : [];
+
+    const batteryStates = Object.fromEntries(
+      sanitizedBatteries.map((battery, index) => [
+        battery.id || `${id}_b${index + 1}`,
+        {
+          handoverStatus: 'pending' as const,
+          paymentStatus: input.paymentStatus,
+          deliveredDate: '',
+        },
+      ])
+    );
+
+    const hasMulti = sanitizedBatteries.length > 1;
+    const primaryItem = sanitizedBatteries[0];
+
+    const resolvedBatteryName = hasMulti
+      ? sanitizeText(
+          `${primaryItem.batteryName} (+${sanitizedBatteries.length - 1} more)`,
+          FIELD_LIMITS.batteryName
+        ) || 'Battery'
+      : sanitizeText(
+          primaryItem?.batteryName || input.batteryName || 'Battery',
+          FIELD_LIMITS.batteryName
+        ) || 'Battery';
+
+    const resolvedVoltage = hasMulti
+      ? sanitizeText(`${sanitizedBatteries.length} Batteries`, FIELD_LIMITS.chargingVoltage)
+      : sanitizeText(
+          primaryItem?.voltage || input.voltage || '150 Ah',
+          FIELD_LIMITS.chargingVoltage
+        ) || '150 Ah';
+
+    const resolvedSerial = sanitizeText(
+      primaryItem?.serialNumber || input.serialNumber || '',
+      FIELD_LIMITS.serialNumber
+    );
+
+    const resolvedAmount =
+      sanitizedBatteries.length > 0
+        ? clampNumber(
+            sanitizedBatteries.reduce((sum, item) => sum + item.amount, 0),
+            0,
+            1000000
+          )
+        : clampNumber(Number(input.amount), 0, 1000000);
+
     const payload = {
       ownerId: activeUser.uid,
       receiptNo,
       dropDate: ensureValidDate(input.dropDate),
       customerName: sanitizeText(input.customerName, FIELD_LIMITS.customerName) || 'Customer',
       mobileNumber: sanitizeText(input.mobileNumber, FIELD_LIMITS.mobileNumber),
-      batteryName: sanitizeText(input.batteryName, FIELD_LIMITS.batteryName) || 'Battery',
-      voltage: sanitizeText(input.voltage || '12V', FIELD_LIMITS.chargingVoltage) || '12V',
-      amount: clampNumber(Number(input.amount), 0, 1000000),
+      batteryName: resolvedBatteryName,
+      voltage: resolvedVoltage,
+      ...(resolvedSerial ? { serialNumber: resolvedSerial } : {}),
+      ...(sanitizedBatteries.length > 0 ? { batteries: sanitizedBatteries } : {}),
+      ...(sanitizedBatteries.length > 0 ? { batteryStates } : {}),
+      amount: resolvedAmount,
       paymentStatus: input.paymentStatus,
       status: 'charging' as const,
       deliveredDate: '',
@@ -2182,13 +1996,22 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     };
 
     setChargingTickets((prev) => [createdRecord, ...prev.filter((c) => c.id !== id)]);
-    setActiveReceipt({ kind: 'charging', data: createdRecord }, shouldAutoPrintNewBill());
-    notify('success', `Charging receipt ${receiptNo} generated.`);
+    setActiveReceipt({ kind: 'charging', data: createdRecord }, false);
+    notify(
+      'success',
+      hasMulti
+        ? `Charging bill ${receiptNo} saved (${sanitizedBatteries.length} batteries).`
+        : `Charging receipt ${receiptNo} generated.`
+    );
     void logActivity({
       category: 'charging',
       action: 'charging_create',
-      title: 'Charging Bill Created',
-      detail: `${payload.customerName} · ${payload.batteryName} (${payload.voltage}) · Fee ${payload.amount} (${payload.paymentStatus})`,
+      title: hasMulti
+        ? `Charging Bill Created (${sanitizedBatteries.length} Batteries)`
+        : 'Charging Bill Created',
+      detail: `${payload.customerName} · ${payload.batteryName} (${payload.voltage})${
+        resolvedSerial ? ` · SN: ${resolvedSerial}` : ''
+      } · Fee ${payload.amount} (${payload.paymentStatus})`,
       refNo: receiptNo,
     });
 
@@ -2227,17 +2050,129 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     });
   };
 
-  const deliverChargingTicket: ShopContextValue['deliverChargingTicket'] = async (id) => {
+  const deliverChargingTicket: ShopContextValue['deliverChargingTicket'] = async (
+    id,
+    batteryId,
+    batteryPaymentStatus = 'paid'
+  ) => {
     const activeUser = await resolveActiveUser();
     const cleanId = sanitizeId(id);
     const path = `shops/${activeUser.uid}/charging/${cleanId}`;
     const today = getTodayDateString();
     const ticket = chargingTickets.find((t) => t.id === cleanId);
+
+    if (batteryId) {
+      if (!ticket) {
+        notify('error', 'Charging bill is not available. Refresh the list and try again.');
+        return;
+      }
+      const cleanBatteryId = sanitizeId(batteryId);
+      const battery = resolveChargingBatteries(ticket).find((item) => item.id === cleanBatteryId);
+      if (!battery) {
+        notify('error', 'Battery row was not found on this bill.');
+        return;
+      }
+      if (battery.handoverStatus === 'received') {
+        notify('info', `${battery.batteryName} is already marked received.`);
+        return;
+      }
+
+      const batteryState = {
+        handoverStatus: 'received' as const,
+        paymentStatus: batteryPaymentStatus,
+        deliveredDate: today,
+      };
+      const nextBatteryStates = {
+        ...(ticket.batteryStates || {}),
+        [cleanBatteryId]: batteryState,
+      };
+      const projectedTicket: ChargingTicket = {
+        ...ticket,
+        batteryStates: nextBatteryStates,
+      };
+      const handoverSummary = getChargingHandoverSummary(projectedTicket);
+      const resolvedBatteries = resolveChargingBatteries(projectedTicket);
+      const allPaid = resolvedBatteries.every((item) => item.paymentStatus === 'paid');
+
+      setChargingTickets((prev) =>
+        prev.map((current) =>
+          current.id === cleanId
+            ? {
+                ...current,
+                batteryStates: nextBatteryStates,
+                ...(handoverSummary.isComplete
+                  ? { status: 'delivered' as const, deliveredDate: today }
+                  : {}),
+                paymentStatus: allPaid ? 'paid' : 'pending',
+                updatedAt: Timestamp.now(),
+              }
+            : current
+        )
+      );
+      notify(
+        'success',
+        `${battery.batteryName} marked received and ${
+          batteryPaymentStatus === 'paid' ? 'paid' : 'payment pending'
+        }.`
+      );
+      void logActivity({
+        category: 'charging',
+        action: 'charging_deliver',
+        title: 'Charging Battery Handed Over',
+        detail: `${ticket.customerName} · ${battery.batteryName} · ${
+          batteryPaymentStatus === 'paid' ? 'Paid' : 'Payment pending'
+        }${handoverSummary.isComplete ? ' · All batteries received' : ''}.`,
+        refNo: ticket.receiptNo,
+      });
+
+      const batteryRef = doc(db, `shops/${activeUser.uid}/charging`, cleanId);
+      const updatePromise = handoverSummary.isComplete
+        ? updateDoc(
+            batteryRef,
+            new FieldPath('batteryStates', cleanBatteryId),
+            batteryState,
+            'paymentStatus',
+            allPaid ? 'paid' : 'pending',
+            'status',
+            'delivered',
+            'deliveredDate',
+            today,
+            'updatedAt',
+            serverTimestamp()
+          )
+        : updateDoc(
+            batteryRef,
+            new FieldPath('batteryStates', cleanBatteryId),
+            batteryState,
+            'paymentStatus',
+            allPaid ? 'paid' : 'pending',
+            'updatedAt',
+            serverTimestamp()
+          );
+      updatePromise.catch((error) => {
+        captureFirestoreError(error, OperationType.UPDATE, path);
+      });
+      return;
+    }
+
+    const batteryStates = ticket
+      ? Object.fromEntries(
+          resolveChargingBatteries(ticket).map((battery) => [
+            battery.id,
+            {
+              handoverStatus: 'received' as const,
+              paymentStatus: 'paid' as const,
+              deliveredDate: today,
+            },
+          ])
+        )
+      : undefined;
     setChargingTickets((prev) =>
       prev.map((t) =>
         t.id === cleanId
           ? {
               ...t,
+              ...(batteryStates ? { batteryStates } : {}),
               status: 'delivered',
               paymentStatus: 'paid',
               deliveredDate: today,
@@ -2258,6 +2193,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     });
     const batch = writeBatch(db);
     batch.update(doc(db, `shops/${activeUser.uid}/charging`, cleanId), {
+      ...(batteryStates ? { batteryStates } : {}),
       status: 'delivered',
       paymentStatus: 'paid',
       deliveredDate: today,
@@ -2316,10 +2252,57 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const safeAmount = clampNumber(Number(amount), 0, 1000000);
     const safeNotes = sanitizeText(notes, FIELD_LIMITS.notes);
     const ticket = chargingTickets.find((t) => t.id === cleanId);
+    const existingBatteries = ticket?.batteries;
+    const resolvedBatteries = ticket ? resolveChargingBatteries(ticket) : [];
+    const updatedBatteries = existingBatteries?.length
+      ? (() => {
+          const originalTotal = existingBatteries.reduce(
+            (sum, battery) => sum + battery.amount,
+            0
+          );
+          let allocatedAmount = 0;
+
+          return existingBatteries.map((battery, index) => {
+            const batteryAmount =
+              index === existingBatteries.length - 1
+                ? safeAmount - allocatedAmount
+                : originalTotal > 0
+                  ? (safeAmount * battery.amount) / originalTotal
+                  : index === 0
+                    ? safeAmount
+                    : 0;
+            allocatedAmount += batteryAmount;
+            return { ...battery, amount: batteryAmount };
+          });
+        })()
+      : undefined;
+    const updatedBatteryStates = updatedBatteries
+      ? Object.fromEntries(
+          updatedBatteries.map((battery, index) => {
+            const existing = resolvedBatteries[index];
+            return [
+              existing.id,
+              {
+                handoverStatus: existing.handoverStatus,
+                paymentStatus,
+                deliveredDate: existing.deliveredDate,
+              },
+            ];
+          })
+        )
+      : undefined;
     setChargingTickets((prev) =>
       prev.map((t) =>
         t.id === cleanId
-          ? { ...t, paymentStatus, amount: safeAmount, notes: safeNotes, updatedAt: Timestamp.now() }
+          ? {
+              ...t,
+              paymentStatus,
+              amount: safeAmount,
+              ...(updatedBatteries ? { batteries: updatedBatteries } : {}),
+              ...(updatedBatteryStates ? { batteryStates: updatedBatteryStates } : {}),
+              notes: safeNotes,
+              updatedAt: Timestamp.now(),
+            }
           : t
       )
     );
@@ -2334,6 +2317,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     updateDoc(doc(db, `shops/${activeUser.uid}/charging`, cleanId), {
       paymentStatus,
       amount: safeAmount,
+      ...(updatedBatteries ? { batteries: updatedBatteries } : {}),
+      ...(updatedBatteryStates ? { batteryStates: updatedBatteryStates } : {}),
       notes: safeNotes,
       updatedAt: serverTimestamp(),
     }).catch((error) => {
@@ -2543,7 +2528,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       updatedAt: Timestamp.now(),
     };
 
-    // Instant local save — explicitly NO receipt modal / NO printing (Terminal-style fast entry)
+    // Save optimistically; the entry form opens the receipt after this mutation returns.
     setTehzabSales((prev) => [createdRecord, ...prev.filter((t) => t.id !== id)]);
     notify(
       'success',
@@ -2574,6 +2559,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       throw new Error('Please enter a name.');
     }
     const litersNumeric = clampNumber(Number(input.litersNumeric), 0.1, 100000);
+    const quantity = clampNumber(Math.round(Number(input.quantity)), 1, 10000);
     const litersLabel = sanitizeText(input.litersLabel, FIELD_LIMITS.litersLabel) || `${litersNumeric}L`;
     const unitPrice = clampNumber(Number(input.unitPrice), 0, 1000000);
     const totalAmount = clampNumber(Number(input.totalAmount), 0, 100000000);
@@ -2586,6 +2572,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       customerName: cleanName,
       litersLabel,
       litersNumeric,
+      quantity,
       unitPrice,
       totalAmount,
       notes: safeNotes,
@@ -2600,6 +2587,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
               customerName: cleanName,
               litersLabel,
               litersNumeric,
+              quantity,
               unitPrice,
               totalAmount,
               notes: safeNotes,
@@ -2673,7 +2661,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   };
 
   // =========================================================================
-  // Terminal Sales Mutations (Fast Name + Price Entry — NEVER Triggers Print)
+  // Terminal Sales Mutations
   // =========================================================================
 
   const createTerminalSale: ShopContextValue['createTerminalSale'] = async (input) => {
@@ -2685,14 +2673,26 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     if (!cleanName) {
       throw new Error('Please enter the terminal name.');
     }
-    const price = clampNumber(Number(input.price), 0, 10000000);
+    const quantity = clampNumber(Math.round(Number(input.quantity)), 1, 10000);
+    const unitPrice = clampNumber(Number(input.price), 0, 10000000);
+    const price = unitPrice * quantity;
+    if (price > 100000000) {
+      throw new Error('Terminal sale total cannot exceed 100,000,000.');
+    }
     const saleDate = ensureValidDate(input.saleDate || getTodayDateString());
+    const receiptNo = getTerminalReceiptNo({ id });
 
     const payload = {
       ownerId: activeUser.uid,
+      receiptNo,
       saleDate,
       terminalName: cleanName,
+      quantity,
+      unitPrice,
       price,
+      customerName: 'Walk-in Customer',
+      mobileNumber: '',
+      notes: '',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -2704,14 +2704,14 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       updatedAt: Timestamp.now(),
     };
 
-    // Instant local save — explicitly NO receipt modal / NO printing!
     setTerminalSales((prev) => [createdRecord, ...prev.filter((t) => t.id !== id)]);
-    notify('success', `Terminal sale saved: ${cleanName} (${shopProfile?.currency || 'Rs.'} ${price.toLocaleString()})`);
+    notify('success', `Terminal sale saved: ${quantity} × ${cleanName} (${shopProfile?.currency || 'Rs.'} ${price.toLocaleString()})`);
     void logActivity({
       category: 'terminal',
       action: 'terminal_create',
       title: 'Terminal Sold',
-      detail: `${cleanName} · Amount ${price}`,
+      detail: `${quantity} × ${cleanName} · Amount ${price}`,
+      refNo: receiptNo,
     });
 
     setDoc(doc(db, `shops/${activeUser.uid}/terminalSales`, id), payload).catch((error) => {
@@ -2727,12 +2727,19 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const path = `shops/${activeUser.uid}/terminalSales/${cleanId}`;
 
     const cleanName = sanitizeText(input.terminalName, FIELD_LIMITS.terminalName) || 'Terminal';
-    const price = clampNumber(Number(input.price), 0, 10000000);
+    const quantity = clampNumber(Math.round(Number(input.quantity)), 1, 10000);
+    const unitPrice = clampNumber(Number(input.price), 0, 10000000);
+    const price = unitPrice * quantity;
+    if (price > 100000000) {
+      throw new Error('Terminal sale total cannot exceed 100,000,000.');
+    }
     const existing = terminalSales.find((t) => t.id === cleanId);
     const saleDate = ensureValidDate(input.saleDate || existing?.saleDate || getTodayDateString());
 
     const updates = {
       terminalName: cleanName,
+      quantity,
+      unitPrice,
       price,
       saleDate,
       updatedAt: serverTimestamp(),
@@ -2743,12 +2750,12 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         t.id === cleanId ? { ...t, ...updates, updatedAt: Timestamp.now() } : t
       )
     );
-    notify('success', `Updated terminal entry: ${cleanName}.`);
+    notify('success', `Updated terminal entry: ${quantity} × ${cleanName}.`);
     void logActivity({
       category: 'terminal',
       action: 'terminal_edit',
       title: 'Terminal Sale Edited',
-      detail: `${cleanName} · Updated price to ${price}`,
+      detail: `${quantity} × ${cleanName} · Updated total to ${price}`,
     });
 
     updateDoc(doc(db, `shops/${activeUser.uid}/terminalSales`, cleanId), updates).catch((error) => {
@@ -3492,9 +3499,15 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         ) || 'Battery Terminal';
         const trmPayload = {
           ownerId: uid,
+          receiptNo: getTerminalReceiptNo({ id: trmId }),
           saleDate: billDate,
           terminalName: trmName,
+          quantity: qty,
+          unitPrice: clampNumber(netLine / qty, 0, 10000000),
           price: clampNumber(netLine, 0, 10000000),
+          customerName,
+          mobileNumber,
+          notes: '',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
@@ -3596,9 +3609,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (input.openReceipt !== false) {
-      const shouldPrint =
-        input.autoPrint !== undefined ? input.autoPrint : shouldAutoPrintNewBill();
-      setActiveReceipt({ kind: 'combined', data: optimisticBill }, shouldPrint);
+      setActiveReceipt({ kind: 'combined', data: optimisticBill }, false);
     }
 
     const syncedPages: string[] = [];
@@ -3780,6 +3791,20 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       const exactClaim = warrantyClaims.find((w) => w.receiptNo.toLowerCase() === needle);
       if (exactClaim) return { kind: 'warranty_claim', data: exactClaim };
 
+      const exactTerm = terminalSales.find(
+        (tr) => getTerminalReceiptNo(tr).toLowerCase() === needle
+      );
+      if (exactTerm) return { kind: 'terminal', data: exactTerm };
+
+      // Exact serial number match on charging tickets (single or multi-battery)
+      const exactChgSerial = chargingTickets.find(
+        (c) =>
+          (c.serialNumber && c.serialNumber.toLowerCase() === needle) ||
+          (Array.isArray(c.batteries) &&
+            c.batteries.some((b) => b.serialNumber && b.serialNumber.toLowerCase() === needle))
+      );
+      if (exactChgSerial) return { kind: 'charging', data: exactChgSerial };
+
       // Partial receiptNo fallback
       const partCombined = combinedBills.find((b) => b.receiptNo.toLowerCase().includes(needle));
       if (partCombined) return { kind: 'combined', data: partCombined };
@@ -3799,9 +3824,14 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       const partClaim = warrantyClaims.find((w) => w.receiptNo.toLowerCase().includes(needle));
       if (partClaim) return { kind: 'warranty_claim', data: partClaim };
 
+      const partTerm = terminalSales.find((tr) =>
+        getTerminalReceiptNo(tr).toLowerCase().includes(needle)
+      );
+      if (partTerm) return { kind: 'terminal', data: partTerm };
+
       return null;
     },
-    [combinedBills, sales, chargingTickets, returns, tehzabSales, warrantyClaims]
+    [combinedBills, sales, chargingTickets, returns, tehzabSales, warrantyClaims, terminalSales]
   );
 
   // =========================================================================
@@ -3809,66 +3839,23 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   // =========================================================================
 
   const restoreShopBackup: ShopContextValue['restoreShopBackup'] = async (backup, scope) => {
-    const uid = await ensureShopProfileReady();
+    const activeUser = await resolveActiveUser();
+    const uid = activeUser.uid;
     const effectiveScope: RestoreScopeSelection = {
       ...ALL_RESTORE_SCOPE,
       ...(scope || {}),
     };
 
-    const totalCandidateCount =
-      (backup.collections.inventory?.length || 0) +
-      (backup.collections.sales?.length || 0) +
-      (backup.collections.charging?.length || 0) +
-      (backup.collections.returns?.length || 0) +
-      (backup.collections.tehzabSales?.length || 0) +
-      (backup.collections.terminalSales?.length || 0) +
-      (backup.collections.expenses?.length || 0) +
-      (backup.collections.barcodeItems?.length || 0) +
-      (backup.collections.combinedBills?.length || 0) +
-      (backup.collections.warrantyClaims?.length || 0);
-
-    if (totalCandidateCount > 50000) {
-      throw new Error('Backup exceeds maximum safety limit (50,000 records per restore).');
-    }
-
-    // Read existing doc IDs from Firestore/cache as well as React state so fresh browsers
-    // do not fail batch writes with already-exists / permission-denied conflicts.
-    const loadExistingIds = async (subCol: string, stateIds: string[]): Promise<Set<string>> => {
-      const ids = new Set(stateIds);
-      try {
-        const snap = await getDocs(
-          query(collection(db, `shops/${uid}/${subCol}`), where('ownerId', '==', uid))
-        );
-        snap.docs.forEach((d) => ids.add(d.id));
-      } catch {
-        // Fallback safely to in-memory state IDs
-      }
-      return ids;
-    };
-
-    const [
-      existingInvIds,
-      existingSaleIds,
-      existingChgIds,
-      existingRetIds,
-      existingTzbIds,
-      existingTermIds,
-      existingExpIds,
-      existingBarcodeIds,
-      existingCombinedIds,
-      existingClaimIds,
-    ] = await Promise.all([
-      effectiveScope.inventory ? loadExistingIds('inventory', inventory.map((i) => i.id)) : Promise.resolve(new Set<string>()),
-      effectiveScope.sales || effectiveScope.warrantyClaims ? loadExistingIds('sales', sales.map((s) => s.id)) : Promise.resolve(new Set<string>()),
-      effectiveScope.charging ? loadExistingIds('charging', chargingTickets.map((c) => c.id)) : Promise.resolve(new Set<string>()),
-      effectiveScope.returns ? loadExistingIds('returns', returns.map((r) => r.id)) : Promise.resolve(new Set<string>()),
-      effectiveScope.tehzabSales ? loadExistingIds('tehzabSales', tehzabSales.map((t) => t.id)) : Promise.resolve(new Set<string>()),
-      effectiveScope.terminalSales ? loadExistingIds('terminalSales', terminalSales.map((t) => t.id)) : Promise.resolve(new Set<string>()),
-      effectiveScope.expenses ? loadExistingIds('expenses', expenses.map((e) => e.id)) : Promise.resolve(new Set<string>()),
-      effectiveScope.barcodeItems ? loadExistingIds('barcodeItems', barcodeItems.map((b) => b.id)) : Promise.resolve(new Set<string>()),
-      effectiveScope.combinedBills ? loadExistingIds('combinedBills', combinedBills.map((b) => b.id)) : Promise.resolve(new Set<string>()),
-      effectiveScope.warrantyClaims ? loadExistingIds('warrantyClaims', warrantyClaims.map((w) => w.id)) : Promise.resolve(new Set<string>()),
-    ]);
+    const existingInvIds = new Set(inventory.map((i) => i.id));
+    const existingSaleIds = new Set(sales.map((s) => s.id));
+    const existingChgById = new Map(chargingTickets.map((c) => [c.id, c]));
+    const existingRetIds = new Set(returns.map((r) => r.id));
+    const existingTzbIds = new Set(tehzabSales.map((t) => t.id));
+    const existingTermIds = new Set(terminalSales.map((t) => t.id));
+    const existingExpIds = new Set(expenses.map((e) => e.id));
+    const existingBarcodeIds = new Set(barcodeItems.map((b) => b.id));
+    const existingCombinedIds = new Set(combinedBills.map((b) => b.id));
+    const existingClaimIds = new Set(warrantyClaims.map((w) => w.id));
 
     const buildPaymentRestoreFields = (rec: {
       paidCash?: number;
@@ -3890,7 +3877,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
     const createOps: { refPath: string; id: string; data: Record<string, unknown> }[] = [];
     const claimCreateOps: { refPath: string; id: string; data: Record<string, unknown> }[] = [];
-    const claimParentUpdates: { saleId: string; data: Record<string, unknown> }[] = [];
     const chargingPostUpdates: {
       id: string;
       status: 'ready' | 'delivered';
@@ -3908,7 +3894,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
-        existingInvIds.add(cleanId);
         createOps.push({
           refPath: `shops/${uid}/inventory`,
           id: cleanId,
@@ -3939,8 +3924,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
-        existingSaleIds.add(cleanId);
-        const receiptNo = sanitizeReceiptNo(sale.receiptNo, 'AMB');
+        const receiptNo =
+          sanitizeId(sale.receiptNo || '') || generateReceiptNo('AMB');
         const safeWarrantyStatus =
           sale.warrantyStatus === 'active' || sale.warrantyStatus === 'none'
             ? { warrantyStatus: sale.warrantyStatus }
@@ -3981,18 +3966,73 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
-    // 3. Charging Tickets (Respects Firestore Rules state-machine: create as 'charging', then transition if ready/delivered)
+    // 3. Charging Tickets (Atomic exact-status restore + automatic status upgrade for existing tickets!)
     if (effectiveScope.charging) {
       for (const chg of backup.collections.charging || []) {
         const cleanId = sanitizeId(chg.id || '') || generateDocId('chg');
-        if (existingChgIds.has(cleanId)) {
-          skippedCount++;
+        const targetStatus: 'charging' | 'ready' | 'delivered' =
+          chg.status === 'delivered'
+            ? 'delivered'
+            : chg.status === 'ready'
+            ? 'ready'
+            : 'charging';
+        const resolvedDeliveredDate =
+          targetStatus === 'delivered'
+            ? sanitizeText(chg.deliveredDate || chg.dropDate || getTodayDateString(), 30) ||
+              getTodayDateString()
+            : '';
+
+        const existingChg = existingChgById.get(cleanId);
+        if (existingChg) {
+          // If backup has a MORE ADVANCED status (e.g. Received/Delivered) than local DB,
+          // upgrade it instead of skipping! Fixes restored tickets staying "Not Received".
+          if (
+            existingChg.status !== 'delivered' &&
+            (targetStatus === 'delivered' ||
+              (targetStatus === 'ready' && existingChg.status === 'charging'))
+          ) {
+            chargingPostUpdates.push({
+              id: cleanId,
+              status: targetStatus,
+              deliveredDate: resolvedDeliveredDate,
+            });
+          } else {
+            skippedCount++;
+          }
           continue;
         }
-        existingChgIds.add(cleanId);
-        const receiptNo = sanitizeReceiptNo(chg.receiptNo, 'CHG');
+
+        const receiptNo =
+          sanitizeId(chg.receiptNo || '') || generateReceiptNo('CHG');
         const paymentStatus: PaymentStatus =
-          chg.paymentStatus === 'paid' ? 'paid' : 'pending';
+          targetStatus === 'delivered' || chg.paymentStatus === 'paid' ? 'paid' : 'pending';
+
+        const restoredBatteries: ChargingBatteryItem[] = Array.isArray(chg.batteries)
+          ? chg.batteries
+              .slice(0, 20)
+              .map((b, index) => ({
+                id: sanitizeId(b.id || '') || `${cleanId}_b${index + 1}`,
+                batteryName:
+                  sanitizeText(b.batteryName || 'Battery', FIELD_LIMITS.batteryName) || 'Battery',
+                voltage:
+                  sanitizeText(b.voltage || '150 Ah', FIELD_LIMITS.chargingVoltage) || '150 Ah',
+                serialNumber: sanitizeText(b.serialNumber || '', FIELD_LIMITS.serialNumber),
+                amount: clampNumber(Number(b.amount) || 0, 0, 1000000),
+              }))
+              .filter((b) => b.batteryName.length > 0)
+          : [];
+        const restoredBatteryStates = Object.fromEntries(
+          restoredBatteries.map((battery, index) => [
+            battery.id || `${cleanId}_b${index + 1}`,
+            {
+              handoverStatus: targetStatus === 'delivered' ? 'received' : 'pending',
+              paymentStatus,
+              deliveredDate: targetStatus === 'delivered' ? resolvedDeliveredDate : '',
+            },
+          ])
+        );
+        const restoredSerial = sanitizeText(chg.serialNumber || '', FIELD_LIMITS.serialNumber);
+
         createOps.push({
           refPath: `shops/${uid}/charging`,
           id: cleanId,
@@ -4004,23 +4044,19 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
             mobileNumber: sanitizeText(chg.mobileNumber || '', FIELD_LIMITS.mobileNumber),
             batteryName: sanitizeText(chg.batteryName || 'Battery', FIELD_LIMITS.batteryName) || 'Battery',
             voltage: sanitizeText(chg.voltage || '150 Ah', FIELD_LIMITS.chargingVoltage) || '150 Ah',
+            ...(restoredSerial ? { serialNumber: restoredSerial } : {}),
+            ...(restoredBatteries.length > 0 ? { batteries: restoredBatteries } : {}),
+            ...(restoredBatteries.length > 0 ? { batteryStates: restoredBatteryStates } : {}),
             amount: clampNumber(Number(chg.amount) || 0, 0, 1000000),
             paymentStatus,
-            status: 'charging',
-            deliveredDate: '',
+            status: targetStatus,
+            deliveredDate: resolvedDeliveredDate,
             ...buildPaymentRestoreFields(chg),
             notes: sanitizeText(chg.notes || '', FIELD_LIMITS.notes),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           },
         });
-        if (chg.status === 'ready' || chg.status === 'delivered') {
-          chargingPostUpdates.push({
-            id: cleanId,
-            status: chg.status,
-            deliveredDate: ensureValidDate(chg.deliveredDate || getTodayDateString()),
-          });
-        }
       }
     }
 
@@ -4032,8 +4068,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
-        existingRetIds.add(cleanId);
-        const receiptNo = sanitizeReceiptNo(ret.receiptNo, 'RET');
+        const receiptNo =
+          sanitizeId(ret.receiptNo || '') || generateReceiptNo('RET');
         const validReturnTypes: ReturnTypeOption[] = [
           'warranty_claim',
           'cash_refund',
@@ -4076,8 +4112,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
-        existingTzbIds.add(cleanId);
-        const receiptNo = sanitizeReceiptNo(tzb.receiptNo, 'TZB');
+        const receiptNo =
+          sanitizeId(tzb.receiptNo || '') || generateReceiptNo('TZB');
         const validProductTypes: TehzabProductType[] = [
           'tehzab',
           'distilled_water',
@@ -4118,7 +4154,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
-        existingTermIds.add(cleanId);
         createOps.push({
           refPath: `shops/${uid}/terminalSales`,
           id: cleanId,
@@ -4144,7 +4179,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
-        existingExpIds.add(cleanId);
         createOps.push({
           refPath: `shops/${uid}/expenses`,
           id: cleanId,
@@ -4171,7 +4205,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
-        existingBarcodeIds.add(cleanId);
         const cleanCode = sanitizeBarcodeCode(bc.code || '') || `BC-${cleanId.slice(-4).toUpperCase()}`;
         const validCats: ShopBarcodeCategory[] = ['selling', 'charging', 'tehzab', 'terminal'];
         const safeCat: ShopBarcodeCategory = validCats.includes(bc.category) ? bc.category : 'selling';
@@ -4201,7 +4234,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
-    // 8. Combined Multi-Item Bills (sanitize every line item strictly to avoid undefined field errors)
+    // 8. Combined Multi-Item Bills
     if (effectiveScope.combinedBills) {
       for (const cb of backup.collections.combinedBills || []) {
         const cleanId = sanitizeId(cb.id || '') || generateDocId('pos');
@@ -4210,27 +4243,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           continue;
         }
         if (!Array.isArray(cb.items) || cb.items.length === 0) continue;
-        existingCombinedIds.add(cleanId);
-        const receiptNo = sanitizeReceiptNo(cb.receiptNo, 'POS');
-        const safeItems: CombinedBillLineItem[] = cb.items.slice(0, 30).map((it) => {
-          const qty = clampNumber(Math.round(Number(it.quantity) || 1), 1, 10000);
-          const unitPrice = clampNumber(Number(it.unitPrice) || 0, 0, 10000000);
-          return {
-            barcodeCode: sanitizeBarcodeCode(it.barcodeCode || '') || 'ITEM',
-            category: (['selling', 'charging', 'tehzab', 'terminal'].includes(it.category)
-              ? it.category
-              : 'selling') as ShopBarcodeCategory,
-            label: sanitizeText(it.label || 'Shop Item', FIELD_LIMITS.barcodeLabel) || 'Shop Item',
-            spec: sanitizeText(it.spec || '-', FIELD_LIMITS.barcodeSpec) || '-',
-            quantity: qty,
-            unitPrice,
-            lineTotal: clampNumber(Number(it.lineTotal) || qty * unitPrice, 0, 100000000),
-            warranty: sanitizeText(it.warranty || '', FIELD_LIMITS.warranty),
-            linkedDocId: sanitizeId(it.linkedDocId || ''),
-            linkedReceiptNo: sanitizeText(it.linkedReceiptNo || '', FIELD_LIMITS.receiptNo),
-          };
-        });
-
+        const receiptNo = sanitizeId(cb.receiptNo || '') || generateReceiptNo('POS');
         createOps.push({
           refPath: `shops/${uid}/combinedBills`,
           id: cleanId,
@@ -4242,8 +4255,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
               sanitizeText(cb.customerName || 'Walk-in Customer', FIELD_LIMITS.customerName) ||
               'Walk-in Customer',
             mobileNumber: sanitizeText(cb.mobileNumber || '', FIELD_LIMITS.mobileNumber),
-            items: safeItems,
-            itemCount: clampNumber(Math.round(Number(cb.itemCount) || safeItems.length), 1, 1000),
+            items: cb.items.slice(0, 30),
+            itemCount: clampNumber(Math.round(Number(cb.itemCount) || cb.items.length), 1, 1000),
             subtotal: clampNumber(Number(cb.subtotal) || 0, 0, 100000000),
             discount: clampNumber(Number(cb.discount) || 0, 0, 10000000),
             totalAmount: clampNumber(Number(cb.totalAmount) || 0, 0, 100000000),
@@ -4257,7 +4270,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
-    // 9. Warranty Claims (restored in pass 2 after parent BatterySale docs exist, then link parent sale in pass 3)
+    // 9. Warranty Claims (restored in a second pass after parent BatterySale docs exist)
     if (effectiveScope.warrantyClaims) {
       for (const wc of backup.collections.warrantyClaims || []) {
         const cleanId = sanitizeId(wc.id || '') || generateDocId('wrn');
@@ -4266,6 +4279,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
+        // Only create claim if parent sale exists or is being restored in this pass
         if (!cleanSaleId || !restoredSaleIdSet.has(cleanSaleId)) {
           skippedCount++;
           continue;
@@ -4278,8 +4292,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
-        existingClaimIds.add(cleanId);
-        const receiptNo = sanitizeReceiptNo(wc.receiptNo, 'WRN');
+        const receiptNo = sanitizeId(wc.receiptNo || '') || generateReceiptNo('WRN');
         const validActions: WarrantyClaimAction[] = [
           'replaced_removed',
           'voided_removed',
@@ -4288,12 +4301,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         const safeAction: WarrantyClaimAction = validActions.includes(wc.claimAction)
           ? wc.claimAction
           : 'replaced_removed';
-        const claimDate = ensureValidDate(wc.claimDate);
-        const diagFault =
-          sanitizeText(wc.diagnosticFault || 'Warranty Claim', 200) || 'Warranty Claim';
-        const replacementSerial = sanitizeText(wc.replacementSerial || '', FIELD_LIMITS.warranty);
-        const warrantyCardNo = sanitizeText(wc.warrantyCardNo || '', FIELD_LIMITS.warranty);
-
         claimCreateOps.push({
           refPath: `shops/${uid}/warrantyClaims`,
           id: cleanId,
@@ -4303,7 +4310,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
             saleId: cleanSaleId,
             originalReceiptNo:
               sanitizeText(wc.originalReceiptNo || receiptNo, FIELD_LIMITS.receiptNo) || receiptNo,
-            claimDate,
+            claimDate: ensureValidDate(wc.claimDate),
             originalSaleDate: ensureValidDate(wc.originalSaleDate),
             customerName:
               sanitizeText(wc.customerName || 'Customer', FIELD_LIMITS.customerName) || 'Customer',
@@ -4312,68 +4319,43 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
               sanitizeText(wc.batteryName || 'Battery', FIELD_LIMITS.batteryName) || 'Battery',
             capacityAh: sanitizeText(wc.capacityAh || '', FIELD_LIMITS.capacityAh),
             warrantyPeriod: sanitizeText(wc.warrantyPeriod || '', FIELD_LIMITS.warranty),
-            warrantyCardNo,
+            warrantyCardNo: sanitizeText(wc.warrantyCardNo || '', FIELD_LIMITS.warranty),
             oldBatterySerial: sanitizeText(wc.oldBatterySerial || '', FIELD_LIMITS.warranty),
-            replacementSerial,
+            replacementSerial: sanitizeText(wc.replacementSerial || '', FIELD_LIMITS.warranty),
             claimAction: safeAction,
-            diagnosticFault: diagFault,
+            diagnosticFault:
+              sanitizeText(wc.diagnosticFault || 'Warranty Claim', 200) || 'Warranty Claim',
             notes: sanitizeText(wc.notes || '', FIELD_LIMITS.notes),
             createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          },
-        });
-
-        claimParentUpdates.push({
-          saleId: cleanSaleId,
-          data: {
-            warrantyStatus: safeAction === 'voided_removed' ? 'voided' : 'claimed',
-            warrantyClaimedDate: claimDate,
-            warrantyClaimReason: sanitizeText(diagFault, 300),
-            warrantyReplacementSerial: replacementSerial,
-            warrantyClaimId: cleanId,
-            warrantyCardNo,
             updatedAt: serverTimestamp(),
           },
         });
       }
     }
 
-    const commitCreateOpsWithFallback = async (
-      ops: { refPath: string; id: string; data: Record<string, unknown> }[]
-    ): Promise<{ committed: number; skippedOrFailed: number }> => {
-      let committed = 0;
-      let skippedOrFailed = 0;
-      const CHUNK_SIZE = 350;
-
-      for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
-        const chunk = ops.slice(i, i + CHUNK_SIZE);
+    try {
+      // Commit primary creates in safe chunks of 400 (well under Firestore's 500 batch limit)
+      const CHUNK_SIZE = 400;
+      for (let i = 0; i < createOps.length; i += CHUNK_SIZE) {
+        const chunk = createOps.slice(i, i + CHUNK_SIZE);
         const batch = writeBatch(db);
         for (const op of chunk) {
           batch.set(doc(db, op.refPath, op.id), op.data);
         }
-        try {
-          await batch.commit();
-          committed += chunk.length;
-        } catch {
-          // Per-record fallback ensures a single legacy/conflicting document never aborts the entire restore
-          for (const op of chunk) {
-            try {
-              await setDoc(doc(db, op.refPath, op.id), op.data);
-              committed++;
-            } catch {
-              skippedOrFailed++;
-            }
-          }
-        }
+        await batch.commit();
       }
-      return { committed, skippedOrFailed };
-    };
 
-    try {
-      const pass1 = await commitCreateOpsWithFallback(createOps);
-      const pass2 = await commitCreateOpsWithFallback(claimCreateOps);
+      // Commit warranty claims in pass 2 (after parent sales docs are guaranteed committed)
+      for (let i = 0; i < claimCreateOps.length; i += CHUNK_SIZE) {
+        const chunk = claimCreateOps.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        for (const op of chunk) {
+          batch.set(doc(db, op.refPath, op.id), op.data);
+        }
+        await batch.commit();
+      }
 
-      const CHUNK_SIZE = 350;
+      // Commit 2nd-step status transitions for ready/delivered charging tickets
       for (let i = 0; i < chargingPostUpdates.length; i += CHUNK_SIZE) {
         const chunk = chargingPostUpdates.slice(i, i + CHUNK_SIZE);
         const batch = writeBatch(db);
@@ -4392,116 +4374,81 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
             });
           }
         }
-        try {
-          await batch.commit();
-        } catch {
-          for (const upd of chunk) {
-            try {
-              await updateDoc(
-                doc(db, `shops/${uid}/charging`, upd.id),
-                upd.status === 'ready'
-                  ? { status: 'ready', updatedAt: serverTimestamp() }
-                  : {
-                      status: 'delivered',
-                      paymentStatus: 'paid',
-                      deliveredDate: sanitizeText(upd.deliveredDate, 30),
-                      updatedAt: serverTimestamp(),
-                    }
-              );
-            } catch {
-              // Skip if ticket transition not allowed
-            }
-          }
-        }
-      }
-
-      // Pass 3: Lock warranty status on parent sales for restored warranty claims
-      for (const parentUpd of claimParentUpdates) {
-        try {
-          await updateDoc(doc(db, `shops/${uid}/sales`, parentUpd.saleId), parentUpd.data);
-        } catch {
-          // Skip if parent sale already locked or missing
-        }
+        await batch.commit();
       }
 
       // 10. Optional Shop Profile settings restore
       let profileRestored = false;
-      const baseProfile = shopProfileRef.current;
-      if (effectiveScope.shopProfile && backup.shopProfile && baseProfile) {
+      if (effectiveScope.shopProfile && backup.shopProfile && shopProfile) {
         const bp = backup.shopProfile;
-        const parsedRate = Number(
-          bp.defaultTehzabRatePerLiter ?? baseProfile.defaultTehzabRatePerLiter
-        );
-        const safeRate =
-          Number.isFinite(parsedRate) && parsedRate >= 0
-            ? clampNumber(parsedRate, 0, 100000)
-            : 120;
-
         await updateDoc(doc(db, 'shops', uid), {
           shopName:
-            sanitizeText(bp.shopName || baseProfile.shopName, FIELD_LIMITS.shopName) ||
-            baseProfile.shopName,
+            sanitizeText(bp.shopName || shopProfile.shopName, FIELD_LIMITS.shopName) ||
+            shopProfile.shopName,
           username:
-            sanitizeText(bp.username || baseProfile.username, FIELD_LIMITS.username) ||
-            baseProfile.username,
-          phone: sanitizeText(bp.phone ?? baseProfile.phone, FIELD_LIMITS.phone),
+            sanitizeText(bp.username || shopProfile.username, FIELD_LIMITS.username) ||
+            shopProfile.username,
+          phone: sanitizeText(bp.phone ?? shopProfile.phone, FIELD_LIMITS.phone),
           mobileNumber: sanitizeText(
-            bp.mobileNumber ?? baseProfile.mobileNumber ?? '',
+            bp.mobileNumber ?? shopProfile.mobileNumber ?? '',
             FIELD_LIMITS.mobileNumber
           ),
           shopEmail: sanitizeText(
-            bp.shopEmail ?? baseProfile.shopEmail ?? '',
+            bp.shopEmail ?? shopProfile.shopEmail ?? '',
             FIELD_LIMITS.email
           ),
           proprietorName: sanitizeText(
-            bp.proprietorName ?? baseProfile.proprietorName ?? '',
+            bp.proprietorName ?? shopProfile.proprietorName ?? '',
             FIELD_LIMITS.proprietorName
           ),
           servedBy: sanitizeText(
-            bp.servedBy ?? baseProfile.servedBy ?? '',
+            bp.servedBy ?? shopProfile.servedBy ?? '',
             FIELD_LIMITS.servedBy
           ),
-          address: sanitizeText(bp.address ?? baseProfile.address, FIELD_LIMITS.address),
+          address: sanitizeText(bp.address ?? shopProfile.address, FIELD_LIMITS.address),
           currency:
-            sanitizeText(bp.currency || baseProfile.currency, FIELD_LIMITS.currency) ||
-            baseProfile.currency,
+            sanitizeText(bp.currency || shopProfile.currency, FIELD_LIMITS.currency) ||
+            shopProfile.currency,
           receiptFooter: sanitizeText(
-            bp.receiptFooter ?? baseProfile.receiptFooter,
+            bp.receiptFooter ?? shopProfile.receiptFooter,
             FIELD_LIMITS.receiptFooter
           ),
-          defaultTehzabRatePerLiter: safeRate,
+          defaultTehzabRatePerLiter: clampNumber(
+            Number(bp.defaultTehzabRatePerLiter ?? shopProfile.defaultTehzabRatePerLiter) || 120,
+            0,
+            100000
+          ),
           updatedAt: serverTimestamp(),
         });
         profileRestored = true;
       }
 
-      const totalRestored = pass1.committed + pass2.committed;
-      const totalSkipped = skippedCount + pass1.skippedOrFailed + pass2.skippedOrFailed;
-
-      // Immediately refresh state from Firebase server & flush warm/emergency caches so
-      // restored data is 100% visible immediately and persists across page reloads cleanly.
-      await syncNowFromCloud();
+      const totalRestored = createOps.length + claimCreateOps.length + chargingPostUpdates.length;
 
       logIncident(
         {
           severity: 'info',
           source: 'backup',
-          message: `Restored ${totalRestored} missing record(s)${profileRestored ? ' + Shop Profile' : ''}; skipped ${totalSkipped} existing/invalid record(s).`,
+          message: `Restored ${createOps.length + claimCreateOps.length} record(s), upgraded ${chargingPostUpdates.length} charging status(es)${profileRestored ? ' + Shop Profile' : ''}; skipped ${skippedCount} existing record(s).`,
         },
         uid
       );
 
       notify(
         'success',
-        `Backup permanently restored: ${totalRestored} record(s) saved to cloud${profileRestored ? ' + Shop Profile updated' : ''}${totalSkipped > 0 ? `, ${totalSkipped} already present` : ''}.`
+        `Backup restored: ${createOps.length + claimCreateOps.length} imported${
+          chargingPostUpdates.length > 0
+            ? `, ${chargingPostUpdates.length} charging status(es) updated to Received/Ready`
+            : ''
+        }${profileRestored ? ' + Shop Profile updated' : ''}, ${skippedCount} already up to date.`
       );
       void logActivity({
         category: 'security',
         action: 'backup_restore',
-        title: 'JSON Backup Restored Permanently',
-        detail: `Restored ${totalRestored} record(s)${profileRestored ? ' & Shop Profile' : ''}; skipped ${totalSkipped} record(s).`,
+        title: 'JSON Backup Restored',
+        detail: `Restored ${createOps.length + claimCreateOps.length} record(s), updated ${chargingPostUpdates.length} charging status(es)${profileRestored ? ' & Shop Profile' : ''}; skipped ${skippedCount} existing.`,
       });
-      return { restoredCount: totalRestored, skippedCount: totalSkipped, profileRestored };
+      return { restoredCount: totalRestored, skippedCount, profileRestored };
     } catch (error) {
       captureFirestoreError(error, OperationType.WRITE, `shops/${uid}`);
       throw error;
@@ -4510,17 +4457,13 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
   const clearLocalCacheAndResync = useCallback(() => {
     clearAllWarmCaches();
-    notify('info', 'Local warm cache cleared. Syncing fresh records from Firebase server...');
-    void syncNowFromCloud().then((res) => {
-      if (res.ok) {
-        notify('success', `Synced ${res.syncedDocs} cloud record(s) from Firebase.`);
-      } else {
-        setTimeout(() => {
-          window.location.reload();
-        }, 350);
-      }
+    notify('info', 'Clearing local cache & IndexedDB... resyncing fresh data from cloud.');
+    void purgeFirestoreLocalCache().finally(() => {
+      window.setTimeout(() => {
+        window.location.reload();
+      }, 250);
     });
-  }, [notify, syncNowFromCloud]);
+  }, [notify]);
 
   // =========================================================================
   // Automated & Manual Firestore Backup Engine (Per-UID Vault + JSON Export)
@@ -5165,9 +5108,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       profileLoading,
       dataLoading,
       shopProfile,
-      lastCloudSyncAt,
-      ensureShopProfileReady,
-      syncNowFromCloud,
       inventory,
       sales,
       chargingTickets,
@@ -5268,9 +5208,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       profileLoading,
       dataLoading,
       shopProfile,
-      lastCloudSyncAt,
-      ensureShopProfileReady,
-      syncNowFromCloud,
       inventory,
       sales,
       chargingTickets,

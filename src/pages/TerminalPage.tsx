@@ -9,6 +9,7 @@ import {
   X,
   CheckCircle2,
   Calendar,
+  Eye,
 } from 'lucide-react';
 import { useShop } from '../context/ShopContext';
 import type { TerminalSale } from '../types/pos';
@@ -31,6 +32,7 @@ export const TerminalPage = React.memo(function TerminalPage() {
     createTerminalSale,
     updateTerminalSale,
     deleteTerminalSale,
+    setActiveReceipt,
   } = useShop();
 
   const currency = shopProfile?.currency || 'Rs.';
@@ -40,8 +42,9 @@ export const TerminalPage = React.memo(function TerminalPage() {
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const priceInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Minimal Fast-Entry Form: ONLY Terminal Name + Price (Saves directly — NO printing)
+  // Fast entry opens the saved receipt so print and WhatsApp actions are available.
   const [terminalName, setTerminalName] = useState('');
+  const [quantity, setQuantity] = useState('1');
   const [price, setPrice] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
@@ -54,6 +57,7 @@ export const TerminalPage = React.memo(function TerminalPage() {
   // Inline Edit & Two-Step Delete State
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
+  const [editQuantity, setEditQuantity] = useState('1');
   const [editPrice, setEditPrice] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
@@ -69,11 +73,11 @@ export const TerminalPage = React.memo(function TerminalPage() {
       allAmount += item.price;
       if (item.saleDate === today) {
         todayAmount += item.price;
-        todayCount += 1;
+        todayCount += item.quantity || 1;
       }
       if (item.saleDate.startsWith(currentMonth)) {
         monthAmount += item.price;
-        monthCount += 1;
+        monthCount += item.quantity || 1;
       }
     }
 
@@ -116,6 +120,7 @@ export const TerminalPage = React.memo(function TerminalPage() {
     e.preventDefault();
     const cleanName = terminalName.trim();
     const parsedPrice = Number(price);
+    const parsedQuantity = Number(quantity);
 
     if (!cleanName) {
       setFormError('Enter terminal name.');
@@ -127,16 +132,31 @@ export const TerminalPage = React.memo(function TerminalPage() {
       priceInputRef.current?.focus();
       return;
     }
+    if (!Number.isInteger(parsedQuantity) || parsedQuantity < 1 || parsedQuantity > 10000) {
+      setFormError('Enter a whole-number quantity between 1 and 10,000 pieces.');
+      return;
+    }
+    if (parsedPrice > 10000000) {
+      setFormError('The unit price cannot exceed 10,000,000.');
+      return;
+    }
+    if (parsedPrice * parsedQuantity > 100000000) {
+      setFormError('The bill total cannot exceed 100,000,000.');
+      return;
+    }
 
     setFormError('');
     setSubmitting(true);
     try {
-      await createTerminalSale({
+      const savedSale = await createTerminalSale({
         terminalName: cleanName,
         price: parsedPrice,
+        quantity: parsedQuantity,
         saleDate: getTodayDateString(),
       });
+      setActiveReceipt({ kind: 'terminal', data: savedSale }, false);
       setTerminalName('');
+      setQuantity('1');
       setPrice('');
       requestAnimationFrame(() => nameInputRef.current?.focus());
     } catch (err) {
@@ -150,23 +170,36 @@ export const TerminalPage = React.memo(function TerminalPage() {
     setConfirmDeleteId(null);
     setEditingId(item.id);
     setEditName(item.terminalName);
-    setEditPrice(String(item.price));
+    setEditQuantity(String(item.quantity || 1));
+    setEditPrice(String(item.unitPrice ?? item.price));
   };
 
   const cancelEdit = () => {
     setEditingId(null);
     setEditName('');
+    setEditQuantity('1');
     setEditPrice('');
   };
 
   const saveEdit = async (item: TerminalSale) => {
     const cleanName = editName.trim();
     const parsedPrice = Number(editPrice);
-    if (!cleanName || !Number.isFinite(parsedPrice) || parsedPrice < 0) return;
+    const parsedQuantity = Number(editQuantity);
+    if (
+      !cleanName ||
+      !Number.isFinite(parsedPrice) ||
+      parsedPrice < 0 ||
+      parsedPrice > 10000000 ||
+      !Number.isInteger(parsedQuantity) ||
+      parsedQuantity < 1 ||
+      parsedQuantity > 10000 ||
+      parsedPrice * parsedQuantity > 100000000
+    ) return;
 
     await updateTerminalSale(item.id, {
       terminalName: cleanName,
       price: parsedPrice,
+      quantity: parsedQuantity,
       saleDate: item.saleDate,
     });
     cancelEdit();
@@ -187,7 +220,7 @@ export const TerminalPage = React.memo(function TerminalPage() {
             {formatCurrency(summary.todayAmount, currency)}
           </p>
           <p className="text-xs text-slate-500 mt-1.5">
-            {summary.todayCount} {summary.todayCount === 1 ? 'terminal' : 'terminals'} sold today
+            {summary.todayCount} {summary.todayCount === 1 ? 'piece' : 'pieces'} sold today
           </p>
         </div>
 
@@ -197,7 +230,7 @@ export const TerminalPage = React.memo(function TerminalPage() {
             {formatCurrency(summary.monthAmount, currency)}
           </p>
           <p className="text-xs text-slate-500 mt-1.5">
-            {summary.monthCount} {summary.monthCount === 1 ? 'entry' : 'entries'} this month
+            {summary.monthCount} {summary.monthCount === 1 ? 'piece' : 'pieces'} sold this month
           </p>
         </div>
 
@@ -214,7 +247,7 @@ export const TerminalPage = React.memo(function TerminalPage() {
 
       {/* Main Workspace: Left Fast-Entry Card + Right Live Terminal Ledger */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Fast Terminal Entry Form (Name + Price ONLY — Direct Save, No Print) */}
+        {/* Fast Terminal Entry Form */}
         <section className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
           <div className="flex items-center gap-2.5 pb-3 border-b border-slate-100">
             <div className="w-9 h-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0">
@@ -225,7 +258,7 @@ export const TerminalPage = React.memo(function TerminalPage() {
                 Terminal Quick Sale
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Enter terminal name &amp; price — saves directly without printing
+                Save a quantity-based sale and open its bill
               </p>
             </div>
           </div>
@@ -262,10 +295,30 @@ export const TerminalPage = React.memo(function TerminalPage() {
 
             <div>
               <label
+                htmlFor="terminal-quantity-input"
+                className="block text-xs font-bold text-slate-700 mb-1.5"
+              >
+                Quantity (pieces)
+              </label>
+              <input
+                id="terminal-quantity-input"
+                type="number"
+                inputMode="numeric"
+                min="1"
+                max="10000"
+                step="1"
+                value={quantity}
+                onChange={(event) => setQuantity(event.target.value)}
+                className="w-full h-11 px-3.5 text-base sm:text-sm font-mono-num font-bold text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-600/20 focus:border-indigo-600"
+              />
+            </div>
+
+            <div>
+              <label
                 htmlFor="terminal-price-input"
                 className="block text-xs font-bold text-slate-700 mb-1.5"
               >
-                Selling Price ({currency})
+                Unit Price ({currency})
               </label>
               <div className="relative">
                 <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-mono-num font-bold text-slate-500">
@@ -277,6 +330,7 @@ export const TerminalPage = React.memo(function TerminalPage() {
                   type="number"
                   inputMode="decimal"
                   min="0"
+                  max="10000000"
                   step="any"
                   value={price}
                   onChange={(e) => {
@@ -287,6 +341,15 @@ export const TerminalPage = React.memo(function TerminalPage() {
                   className="w-full h-11 pl-12 pr-3.5 text-base sm:text-sm font-mono-num font-bold text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-600/20 focus:border-indigo-600"
                 />
               </div>
+              <p className="mt-1.5 text-xs text-slate-500">
+                Bill total:{' '}
+                <span className="font-bold text-slate-800">
+                  {formatCurrency(
+                    (Number(price) || 0) * Math.max(1, Math.round(Number(quantity) || 1)),
+                    currency
+                  )}
+                </span>
+              </p>
             </div>
 
             {formError && (
@@ -306,7 +369,7 @@ export const TerminalPage = React.memo(function TerminalPage() {
 
             <div className="flex items-center gap-2 text-[11px] text-slate-500 pt-1">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-              <span>Saves instantly to Dashboard &amp; cloud — no receipt print dialog.</span>
+              <span>Bill saved. Print it or share it on WhatsApp from the receipt.</span>
             </div>
           </form>
         </section>
@@ -401,7 +464,7 @@ export const TerminalPage = React.memo(function TerminalPage() {
                     <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-500">
                       <th className="py-3 px-5">Date</th>
                       <th className="py-3 px-4">Terminal Name</th>
-                      <th className="py-3 px-4 text-right">Price</th>
+                      <th className="py-3 px-4 text-right">Total / Unit Price</th>
                       <th className="py-3 px-5 text-right">Actions</th>
                     </tr>
                   </thead>
@@ -416,14 +479,28 @@ export const TerminalPage = React.memo(function TerminalPage() {
                           </td>
                           <td className="py-3 px-4 font-semibold text-slate-900">
                             {isEditing ? (
-                              <input
-                                type="text"
-                                value={editName}
-                                onChange={(e) => setEditName(e.target.value)}
-                                className="w-full h-9 px-2.5 text-sm border border-indigo-300 rounded-md focus:outline-none focus:border-indigo-600"
-                              />
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  value={editName}
+                                  onChange={(e) => setEditName(e.target.value)}
+                                  className="w-full h-9 px-2.5 text-sm border border-indigo-300 rounded-md focus:outline-none focus:border-indigo-600"
+                                />
+                                <input
+                                  type="number"
+                                  min="1"
+                                  step="1"
+                                  aria-label="Quantity"
+                                  value={editQuantity}
+                                  onChange={(e) => setEditQuantity(e.target.value)}
+                                  className="w-16 h-9 px-2 text-sm text-center font-mono-num border border-indigo-300 rounded-md focus:outline-none focus:border-indigo-600"
+                                />
+                              </div>
                             ) : (
-                              item.terminalName
+                              <>
+                                {item.terminalName}{' '}
+                                <span className="text-slate-500">× {item.quantity || 1}</span>
+                              </>
                             )}
                           </td>
                           <td className="py-3 px-4 font-mono-num font-bold text-slate-950 text-right whitespace-nowrap">
@@ -480,6 +557,14 @@ export const TerminalPage = React.memo(function TerminalPage() {
                               <div className="inline-flex items-center gap-1">
                                 <button
                                   type="button"
+                                  onClick={() => setActiveReceipt({ kind: 'terminal', data: item }, false)}
+                                  aria-label={`Open bill for ${item.terminalName}`}
+                                  className="p-1.5 text-slate-500 hover:text-indigo-700 hover:bg-indigo-50 rounded-md cursor-pointer"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() => startEdit(item)}
                                   aria-label={`Edit ${item.terminalName}`}
                                   className="p-1.5 text-slate-500 hover:text-indigo-700 hover:bg-indigo-50 rounded-md cursor-pointer"
@@ -524,6 +609,16 @@ export const TerminalPage = React.memo(function TerminalPage() {
                           />
                           <input
                             type="number"
+                            inputMode="numeric"
+                            min="1"
+                            step="1"
+                            aria-label="Quantity"
+                            value={editQuantity}
+                            onChange={(e) => setEditQuantity(e.target.value)}
+                            className="w-full h-11 px-3 text-base font-mono-num border border-indigo-300 rounded-lg"
+                          />
+                          <input
+                            type="number"
                             inputMode="decimal"
                             min="0"
                             step="any"
@@ -553,7 +648,7 @@ export const TerminalPage = React.memo(function TerminalPage() {
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0">
                               <p className="text-sm font-bold text-slate-900 break-words">
-                                {item.terminalName}
+                                {item.terminalName} <span className="text-slate-500">× {item.quantity || 1}</span>
                               </p>
                               <p className="text-xs text-slate-500 font-mono-num flex items-center gap-1 mt-0.5">
                                 <Calendar className="w-3 h-3" />
@@ -584,6 +679,22 @@ export const TerminalPage = React.memo(function TerminalPage() {
                               </>
                             ) : (
                               <>
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveReceipt({ kind: 'terminal', data: item }, false)}
+                                  aria-label={`Open bill for ${item.terminalName}`}
+                                  className="p-1.5 text-slate-500 hover:text-indigo-700 hover:bg-indigo-50 rounded-md cursor-pointer"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveReceipt({ kind: 'terminal', data: item }, false)}
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 rounded-lg cursor-pointer"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  Bill
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => startEdit(item)}

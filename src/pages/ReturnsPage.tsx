@@ -103,8 +103,6 @@ export const ReturnsPage = React.memo(function ReturnsPage() {
       setInventoryItemId('');
       setRestocked(false);
       setReason('');
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Could not save return record.');
     } finally {
       setSubmitting(false);
     }

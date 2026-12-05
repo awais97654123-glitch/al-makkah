@@ -1,8 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
-import { Download, Printer, Share2, CheckCircle2, ArrowLeft } from 'lucide-react';
+import {
+  Download,
+  Printer,
+  Share2,
+  CheckCircle2,
+  ArrowLeft,
+  MessageCircle,
+} from 'lucide-react';
 import { QRCodeCanvas } from 'qrcode.react';
 import type { PublicBillPayload } from '../utils/qrBill';
-import { renderBillToPngDataUrl } from '../utils/qrBill';
+import {
+  buildWhatsAppShareUrl,
+  isLocalBillUrl,
+  renderBillToPngDataUrl,
+} from '../utils/qrBill';
 
 interface PublicBillViewerProps {
   payload: PublicBillPayload;
@@ -82,6 +93,22 @@ export function PublicBillViewer({ payload, onExitToApp }: PublicBillViewerProps
           </div>
 
           <div className="flex items-center gap-2">
+            <a
+              href={buildWhatsAppShareUrl(
+                payload.m || '',
+                `${payload.s}\nBill: ${payload.no}\n${
+                  isLocalBillUrl(currentUrl)
+                    ? `Open this bill in the shop POS using receipt number ${payload.no}.`
+                    : currentUrl
+                }`
+              )}
+              title="Open the installed WhatsApp app"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors"
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              WhatsApp
+            </a>
+
             <button
               type="button"
               onClick={handleDownloadImage}

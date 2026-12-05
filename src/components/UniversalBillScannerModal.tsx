@@ -41,9 +41,10 @@ import type {
   ShopBarcodeItem,
   WarrantyClaimAction,
 } from '../types/pos';
-import { formatCurrency, formatDateDisplay } from '../utils/validation';
+import { formatCurrency, formatDateDisplay, getTerminalReceiptNo } from '../utils/validation';
 import { BARCODE_CATEGORY_META } from '../utils/barcode128';
 import { COMMON_WARRANTY_FAULTS, evaluateBatteryWarranty } from '../utils/warranty';
+import { getChargingHandoverSummary, isChargingTicketDelivered, resolveChargingBatteries } from '../utils/charging';
 import { extractReceiptNoFromScan } from '../utils/qrBill';
 import {
   checkRemoteScannerSessionStatus,
@@ -97,20 +98,18 @@ export function UniversalBillScannerModal({
 }: UniversalBillScannerModalProps) {
   const {
     user,
-    authLoading,
     shopProfile,
-    ensureShopProfileReady,
     inventory,
     sales,
     chargingTickets,
     returns,
     tehzabSales,
+    terminalSales,
     warrantyClaims,
     combinedBills,
     findBarcodeByCode,
     findBillByScan,
     deleteCombinedBill,
-    deliverCombinedBillCharging,
     updateBatterySale,
     deleteBatterySale,
     markChargingReady,
@@ -128,18 +127,20 @@ export function UniversalBillScannerModal({
   } = useShop();
 
   const currency = shopProfile?.currency || 'Rs.';
+  const isLocalhostOrigin =
+    typeof window !== 'undefined' &&
+    /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(window.location.hostname);
 
   const [scanInput, setScanInput] = useState('');
   const [cameraOpen, setCameraOpen] = useState(false);
   const [showMobilePair, setShowMobilePair] = useState(false);
   const [remoteSession, setRemoteSession] = useState<RemoteScannerSessionInfo | null>(null);
   const [remoteCreating, setRemoteCreating] = useState(false);
-  const [remoteError, setRemoteError] = useState<string | null>(null);
+  const [remoteError, setRemoteError] = useState('');
   const [remoteConnected, setRemoteConnected] = useState(false);
   const [remoteDeviceLabel, setRemoteDeviceLabel] = useState('');
   const [listenerNonce, setListenerNonce] = useState(0);
   const [copiedPairUrl, setCopiedPairUrl] = useState(false);
-  const remoteCreatingRef = useRef(false);
   const [scannedRef, setScannedRef] = useState<{
     kind: ReceiptData['kind'];
     id: string;
@@ -176,6 +177,9 @@ export function UniversalBillScannerModal({
   // Charging Edit Fields
   const [editChgPayment, setEditChgPayment] = useState<PaymentStatus>('pending');
   const [editChgAmount, setEditChgAmount] = useState('0');
+  const [batteryPaymentChoices, setBatteryPaymentChoices] = useState<Record<string, PaymentStatus>>(
+    {}
+  );
 
   const inputRef = useRef<HTMLInputElement | null>(null);
 
@@ -212,9 +216,22 @@ export function UniversalBillScannerModal({
       const w = warrantyClaims.find((x) => x.id === scannedRef.id);
       return w ? { kind: 'warranty_claim', data: w } : null;
     }
+    if (scannedRef.kind === 'terminal') {
+      const trm = terminalSales.find((x) => x.id === scannedRef.id);
+      return trm ? { kind: 'terminal', data: trm } : null;
+    }
     const t = tehzabSales.find((x) => x.id === scannedRef.id);
     return t ? { kind: 'tehzab', data: t } : null;
-  }, [scannedRef, combinedBills, sales, chargingTickets, returns, tehzabSales, warrantyClaims]);
+  }, [
+    scannedRef,
+    combinedBills,
+    sales,
+    chargingTickets,
+    returns,
+    tehzabSales,
+    terminalSales,
+    warrantyClaims,
+  ]);
 
   const activeBatteryWarranty = useMemo(() => {
     if (!activeBill || activeBill.kind !== 'battery') return null;
@@ -241,15 +258,41 @@ export function UniversalBillScannerModal({
     return entries;
   }, [activeBill, chargingTickets]);
 
+  const batteryChoiceKey = useMemo(() => {
+    if (activeBill?.kind === 'charging') return activeBill.data.id;
+    if (activeBill?.kind === 'combined') {
+      return linkedCombinedCharging.map(({ ticket }) => ticket.id).join('|');
+    }
+    return '';
+  }, [activeBill, linkedCombinedCharging]);
+  useEffect(() => {
+    const tickets =
+      activeBill?.kind === 'charging'
+        ? [activeBill.data]
+        : activeBill?.kind === 'combined'
+          ? linkedCombinedCharging.map(({ ticket }) => ticket)
+          : [];
+    setBatteryPaymentChoices(
+      Object.fromEntries(
+        tickets.flatMap((ticket) =>
+          resolveChargingBatteries(ticket).map((battery) => [
+            battery.id,
+            battery.paymentStatus,
+          ])
+        )
+      )
+    );
+  }, [batteryChoiceKey]);
+
   const pendingCombinedCharging = useMemo(
-    () => linkedCombinedCharging.filter((e) => e.ticket.status !== 'delivered'),
+    () => linkedCombinedCharging.filter((e) => !isChargingTicketDelivered(e.ticket)),
     [linkedCombinedCharging]
   );
 
   const hasPendingCombinedCharging =
     activeBill?.kind === 'combined' && pendingCombinedCharging.length > 0;
   const isStandaloneChargingUnreceived =
-    activeBill?.kind === 'charging' && activeBill.data.status !== 'delivered';
+    activeBill?.kind === 'charging' && !isChargingTicketDelivered(activeBill.data);
   // Unified Conditional Gate: battery_received === false triggers Battery Receiving Form first
   const needsBatteryReceiving = isStandaloneChargingUnreceived || hasPendingCombinedCharging;
   const allCombinedChargingReceived =
@@ -289,7 +332,7 @@ export function UniversalBillScannerModal({
     } else if (bill.kind === 'return') {
       setEditNotes(bill.data.reason);
     } else {
-      setEditNotes(bill.data.notes);
+      setEditNotes(bill.data.notes || '');
     }
     setEditing(true);
   }, []);
@@ -363,7 +406,8 @@ export function UniversalBillScannerModal({
     if (!saved) return;
 
     setRemoteSession((curr) => curr ?? saved);
-    setRemoteError(null);
+    setRemoteConnected(true);
+    setRemoteDeviceLabel((curr) => curr || 'Mobile Scanner');
 
     void checkRemoteScannerSessionStatus(saved.sessionId).then((status) => {
       if (cancelled) return;
@@ -382,65 +426,47 @@ export function UniversalBillScannerModal({
 
   const startMobilePairingSession = useCallback(
     async (forceNew = false) => {
-      if (remoteCreatingRef.current) return;
+      if (!user || !user.emailVerified) {
+        const message = 'Please sign in with a verified account to pair a mobile camera.';
+        setRemoteError(message);
+        notify('error', message);
+        return;
+      }
       if (remoteSession && !forceNew) return;
+      if (remoteCreating) return;
 
-      remoteCreatingRef.current = true;
+      setRemoteError('');
       setRemoteCreating(true);
-      setRemoteError(null);
-
       try {
-        const verifiedUid = await ensureShopProfileReady();
-
-        if (forceNew) {
-          if (remoteSession) {
-            void closeRemoteScannerSession(remoteSession.sessionId, verifiedUid);
-          }
-          clearActivePcScannerSession(verifiedUid);
-          setRemoteSession(null);
-        } else {
-          const saved = loadActivePcScannerSession(verifiedUid);
-          if (saved) {
-            const status = await checkRemoteScannerSessionStatus(saved.sessionId);
-            if (status !== 'closed') {
-              setRemoteSession(saved);
-              return;
-            }
-            clearActivePcScannerSession(verifiedUid);
-          }
+        if (remoteSession && forceNew) {
+          void closeRemoteScannerSession(remoteSession.sessionId, user.uid);
         }
-
         setRemoteConnected(false);
         setRemoteDeviceLabel('');
         const created = await createRemoteScannerSession(
-          verifiedUid,
+          user.uid,
           shopProfile?.shopName || 'Al Makka Battery'
         );
         setRemoteSession(created);
-      } catch (err) {
-        const msg =
-          err instanceof Error && err.message.trim()
-            ? err.message
-            : 'Could not generate mobile pairing QR. Check internet connection and tap Retry.';
-        setRemoteError(msg);
-        notify('error', msg);
+      } catch (error) {
+        const details = error instanceof Error ? error.message : 'Unknown error';
+        const message = /database.*\(default\).*not found/i.test(details)
+          ? 'Firebase Firestore is not initialized. Create the "(default)" Firestore database for this app, then retry pairing.'
+          : `Could not start mobile pairing session: ${details}`;
+        setRemoteError(message);
+        notify('error', message);
       } finally {
-        remoteCreatingRef.current = false;
         setRemoteCreating(false);
       }
     },
-    [ensureShopProfileReady, shopProfile?.shopName, remoteSession, notify]
+    [user, shopProfile?.shopName, remoteSession, remoteCreating, notify]
   );
-
-  const startMobilePairingSessionRef = useRef(startMobilePairingSession);
-  startMobilePairingSessionRef.current = startMobilePairingSession;
 
   const handleDisconnectMobile = useCallback(async () => {
     if (!remoteSession) return;
     const idToClose = remoteSession.sessionId;
     const ownerId = user?.uid || remoteSession.ownerId;
     setRemoteSession(null);
-    setRemoteError(null);
     setRemoteConnected(false);
     setRemoteDeviceLabel('');
     await closeRemoteScannerSession(idToClose, ownerId);
@@ -508,36 +534,17 @@ export function UniversalBillScannerModal({
   }, [remoteSession, listenerNonce, notify]);
 
   // Open directly to the Connect Mobile Camera pairing screen when triggered from Header or ChargingPage
-  const lastHandledPairSignalRef = useRef(0);
   useEffect(() => {
-    if (openMobilePairSignal > 0 && openMobilePairSignal !== lastHandledPairSignalRef.current) {
-      lastHandledPairSignalRef.current = openMobilePairSignal;
+    if (openMobilePairSignal > 0) {
       setScannedRef(null);
       setNotFoundCode(null);
       setEditing(false);
       setConfirmDelete(false);
       setCameraOpen(false);
-      setRemoteError(null);
       setShowMobilePair(true);
-      void startMobilePairingSessionRef.current(false);
+      void startMobilePairingSession(false);
     }
-  }, [openMobilePairSignal]);
-
-  // Automatically generate pairing QR once auth completes if Pair Phone panel opened during warm hydration
-  useEffect(() => {
-    if (
-      open &&
-      showMobilePair &&
-      !remoteSession &&
-      !remoteCreating &&
-      !remoteError &&
-      !authLoading &&
-      user?.uid &&
-      user.emailVerified
-    ) {
-      void startMobilePairingSessionRef.current(false);
-    }
-  }, [open, showMobilePair, remoteSession, remoteCreating, remoteError, authLoading, user]);
+  }, [openMobilePairSignal, startMobilePairingSession]);
 
   // Handle external USB bill scan routed from AppShell when scanner modal was not mounted yet
   const lastExternalScanSeqRef = useRef(0);
@@ -845,6 +852,11 @@ export function UniversalBillScannerModal({
       colorClass: 'bg-cyan-50 text-cyan-800 border-cyan-200',
       icon: Droplets,
     },
+    terminal: {
+      label: 'TERMINAL SALE BILL',
+      colorClass: 'bg-indigo-50 text-indigo-800 border-indigo-200',
+      icon: ShoppingCart,
+    },
     warranty_claim: {
       label: 'WARRANTY CLAIM SLIP',
       colorClass: 'bg-red-50 text-red-800 border-red-300',
@@ -856,13 +868,17 @@ export function UniversalBillScannerModal({
     activeBill !== null &&
     activeBill.kind !== 'warranty_claim' &&
     activeBill.kind !== 'combined' &&
+    activeBill.kind !== 'terminal' &&
     !(activeBill.kind === 'charging' && activeBill.data.status === 'delivered') &&
     !(
       activeBill.kind === 'battery' &&
       (activeBill.data.warrantyStatus === 'claimed' || activeBill.data.warrantyStatus === 'voided')
     );
 
-  const canDeleteActiveBill = activeBill !== null && activeBill.kind !== 'warranty_claim';
+  const canDeleteActiveBill =
+    activeBill !== null &&
+    activeBill.kind !== 'warranty_claim' &&
+    activeBill.kind !== 'terminal';
 
   const computedBatteryEditTotal = Math.max(
     0,
@@ -872,6 +888,11 @@ export function UniversalBillScannerModal({
 
   const editInputCls =
     'w-full h-11 sm:h-9 px-3 text-base sm:text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600';
+  const activeReceiptNo = activeBill
+    ? activeBill.kind === 'terminal'
+      ? getTerminalReceiptNo(activeBill.data)
+      : activeBill.data.receiptNo
+    : '';
 
   if (!open && !cameraOpen) return null;
 
@@ -895,8 +916,8 @@ export function UniversalBillScannerModal({
                   <h2 className="text-sm sm:text-base font-extrabold text-slate-900 font-display truncate">
                     {activeBill
                       ? needsBatteryReceiving && !editing
-                        ? `Battery Receiving · ${activeBill.data.receiptNo}`
-                        : `Bill ${activeBill.data.receiptNo}`
+                        ? `Battery Receiving · ${activeReceiptNo}`
+                        : `Bill ${activeReceiptNo}`
                       : 'Barcode & Bill Scanner'}
                   </h2>
                   <p className="text-[11px] sm:text-xs text-slate-500 truncate">
@@ -1046,16 +1067,6 @@ export function UniversalBillScannerModal({
                           <span className="w-2 h-2 rounded-full bg-emerald-600 animate-pulse" />
                           {remoteDeviceLabel || 'Phone'} Connected
                         </span>
-                      ) : remoteError ? (
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-bold text-red-800 bg-red-100 border border-red-200 rounded-lg">
-                          <AlertTriangle className="w-3.5 h-3.5" />
-                          QR Generation Failed
-                        </span>
-                      ) : remoteCreating ? (
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-bold text-blue-800 bg-blue-100 border border-blue-200 rounded-lg">
-                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                          Generating QR...
-                        </span>
                       ) : (
                         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-bold text-blue-800 bg-blue-100 border border-blue-200 rounded-lg">
                           <Wifi className="w-3.5 h-3.5" />
@@ -1064,35 +1075,50 @@ export function UniversalBillScannerModal({
                       )}
                     </div>
 
+                    {isLocalhostOrigin && (
+                      <p
+                        role="note"
+                        className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900"
+                      >
+                        This POS is open on localhost, which your phone cannot reach. Mobile camera
+                        pairing needs the app’s HTTPS website address; open that address on this PC
+                        before generating the pairing QR.
+                      </p>
+                    )}
+
                     <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
                       {/* Pairing QR Box */}
                       <div className="sm:col-span-5 flex flex-col items-center justify-center bg-white border border-slate-200 rounded-xl p-3.5">
                         {remoteCreating ? (
-                          <div className="w-40 h-40 flex flex-col items-center justify-center gap-2 text-xs font-semibold text-slate-500 text-center px-2">
-                            <RefreshCw className="w-6 h-6 text-blue-600 animate-spin" />
-                            <span>Generating Pairing QR...</span>
+                          <div className="w-40 h-40 flex items-center justify-center text-xs font-semibold text-slate-500">
+                            Generating Pairing QR...
                           </div>
-                        ) : remoteError || !remoteSession ? (
-                          <div className="w-40 min-h-40 flex flex-col items-center justify-center gap-2.5 text-center px-2 py-3">
-                            <AlertTriangle className="w-6 h-6 text-red-600 shrink-0" />
-                            <p className="text-[11px] font-semibold text-red-700 leading-snug">
-                              {remoteError || 'Pairing QR could not be initialized.'}
+                        ) : remoteError ? (
+                          <div
+                            role="alert"
+                            className="w-full min-h-40 flex flex-col items-center justify-center gap-2 text-center"
+                          >
+                            <p className="break-words text-xs font-semibold text-red-700">
+                              {remoteError}
                             </p>
                             <button
                               type="button"
                               onClick={() => void startMobilePairingSession(true)}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
+                              className="px-3 py-1.5 text-xs font-bold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
                             >
-                              <RefreshCw className="w-3.5 h-3.5" />
-                              Retry QR
+                              Retry Pairing
                             </button>
+                          </div>
+                        ) : !remoteSession ? (
+                          <div className="w-40 h-40 flex items-center justify-center text-xs font-semibold text-slate-500">
+                            Pairing session is not available. Retry to generate a QR code.
                           </div>
                         ) : (
                           <>
                             <QRCodeSVG
                               value={remoteSession.pairUrl}
                               size={168}
-                              level="M"
+                              level="L"
                               includeMargin={true}
                               bgColor="#FFFFFF"
                               fgColor="#000000"
@@ -1129,21 +1155,12 @@ export function UniversalBillScannerModal({
                           </span>
                         </div>
 
-                        {typeof window !== 'undefined' &&
-                          (window.location.hostname === 'localhost' ||
-                            window.location.hostname === '127.0.0.1') && (
-                            <div className="p-2 bg-amber-50 border border-amber-200 rounded-lg text-[11px] text-amber-800">
-                              <strong>Local PC Note:</strong> Phones cannot reach{' '}
-                              <code className="font-mono">localhost</code>. Use your live Vercel URL or LAN IP when scanning from a mobile phone.
-                            </div>
-                          )}
-
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
                             disabled={!remoteSession}
                             onClick={() => void handleCopyPairUrl()}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg cursor-pointer"
                           >
                             {copiedPairUrl ? (
                               <Check className="w-3.5 h-3.5 text-emerald-600" />
@@ -1157,10 +1174,10 @@ export function UniversalBillScannerModal({
                             type="button"
                             disabled={remoteCreating}
                             onClick={() => void startMobilePairingSession(true)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer"
                           >
-                            <RefreshCw className={`w-3.5 h-3.5 ${remoteCreating ? 'animate-spin' : ''}`} />
-                            {remoteSession ? 'New QR' : 'Generate QR'}
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            New QR
                           </button>
 
                           {remoteSession && (
@@ -1217,9 +1234,15 @@ export function UniversalBillScannerModal({
                             ? item.data.amount
                             : item.kind === 'return'
                             ? item.data.refundAmount
+                            : item.kind === 'terminal'
+                            ? item.data.price
                             : item.kind === 'warranty_claim'
                             ? 0
                             : item.data.totalAmount;
+                        const receiptNo =
+                          item.kind === 'terminal'
+                            ? getTerminalReceiptNo(item.data)
+                            : item.data.receiptNo;
                         return (
                           <button
                             key={`${item.kind}-${item.data.id}`}
@@ -1235,7 +1258,7 @@ export function UniversalBillScannerModal({
                                 action: 'bill_search',
                                 title: 'Bill Opened via Search',
                                 detail: `Opened ${item.kind} bill for ${item.data.customerName}.`,
-                                refNo: item.data.receiptNo,
+                                refNo: receiptNo,
                               });
                             }}
                             className="w-full px-4 py-3 text-left hover:bg-blue-50/50 transition-colors flex items-center justify-between gap-3 cursor-pointer"
@@ -1248,7 +1271,7 @@ export function UniversalBillScannerModal({
                                   {meta.label}
                                 </span>
                                 <span className="font-mono-num font-bold text-blue-700">
-                                  {item.data.receiptNo}
+                                  {receiptNo}
                                 </span>
                                 <span className="text-slate-400 font-mono-num">
                                   {formatDateDisplay(dateStr)}
@@ -1693,66 +1716,89 @@ export function UniversalBillScannerModal({
                 {activeBill.kind === 'charging' ? (
                   <div className="space-y-2.5">
                     <p className="text-xs font-bold text-slate-700">
-                      Battery Waiting for Customer Pickup
+                      Batteries on this charging receipt
                     </p>
-                    <div className="border border-slate-200 rounded-xl overflow-hidden bg-white p-3.5 flex flex-wrap items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="text-sm font-extrabold text-slate-900">
-                          {activeBill.data.batteryName}{' '}
-                          {activeBill.data.voltage ? (
-                            <span className="font-mono-num text-blue-700">
-                              ({activeBill.data.voltage})
-                            </span>
-                          ) : null}
-                        </p>
-                        <p className="text-xs text-slate-600 mt-0.5">
-                          Slip{' '}
-                          <span className="font-mono-num font-semibold">
-                            {activeBill.data.receiptNo}
-                          </span>
-                          {' · '}Fee{' '}
-                          <span className="font-mono-num font-bold text-slate-900">
-                            {formatCurrency(activeBill.data.amount, currency)}
-                          </span>
-                          {' · '}
-                          <span
-                            className={
-                              activeBill.data.status === 'ready'
-                                ? 'font-bold text-blue-700'
-                                : 'font-bold text-amber-700'
-                            }
-                          >
-                            {activeBill.data.status === 'ready'
-                              ? 'READY FOR PICKUP'
-                              : 'IN SHOP (CHARGING)'}
-                          </span>
-                        </p>
-                        {activeBill.data.notes && (
-                          <p className="text-[11px] text-slate-500 mt-1">
-                            Note: {activeBill.data.notes}
-                          </p>
-                        )}
-                      </div>
+                    <div className="space-y-2">
+                      {resolveChargingBatteries(activeBill.data).map((battery, index) => (
+                        <div
+                          key={battery.id}
+                          className="border border-slate-200 rounded-xl bg-white p-3.5 flex flex-wrap items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-sm font-extrabold text-slate-900">
+                              {index + 1}. {battery.batteryName}{' '}
+                              <span className="font-mono-num text-blue-700">({battery.voltage})</span>
+                            </p>
+                            <p className="text-xs text-slate-600 mt-0.5">
+                              Slip <span className="font-mono-num font-semibold">{activeBill.data.receiptNo}</span>
+                              {' · '}Fee <span className="font-mono-num font-bold text-slate-900">{formatCurrency(battery.amount, currency)}</span>
+                              {battery.serialNumber ? ` · SN ${battery.serialNumber}` : ''}
+                            </p>
+                            {battery.handoverStatus === 'received' && (
+                              <p className="mt-1 text-[11px] font-bold text-emerald-700">
+                                RECEIVED{battery.deliveredDate ? ` · ${formatDateDisplay(battery.deliveredDate)}` : ''}
+                                {' · '}{battery.paymentStatus === 'paid' ? 'PAID' : 'PAYMENT PENDING'}
+                              </p>
+                            )}
+                          </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
-                        {activeBill.data.status === 'charging' && (
-                          <button
-                            type="button"
-                            onClick={() => void markChargingReady(activeBill.data.id)}
-                            className="px-3 py-1.5 text-xs font-bold text-blue-800 bg-blue-50 hover:bg-blue-100 rounded-lg cursor-pointer"
-                          >
-                            Mark Ready
-                          </button>
-                        )}
+                          {battery.handoverStatus === 'received' ? (
+                            <span className="rounded-md bg-emerald-100 px-2.5 py-1 text-[11px] font-extrabold text-emerald-800">
+                              RECEIVED
+                            </span>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <select
+                                aria-label={`Payment status for battery ${index + 1}`}
+                                value={batteryPaymentChoices[battery.id] ?? battery.paymentStatus}
+                                onChange={(event) =>
+                                  setBatteryPaymentChoices((current) => ({
+                                    ...current,
+                                    [battery.id]: event.target.value as PaymentStatus,
+                                  }))
+                                }
+                                className="h-9 rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold"
+                              >
+                                <option value="paid">Fee Paid</option>
+                                <option value="pending">Fee Pending</option>
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void deliverChargingTicket(
+                                    activeBill.data.id,
+                                    battery.id,
+                                    batteryPaymentChoices[battery.id] ?? battery.paymentStatus
+                                  )
+                                }
+                                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-xs font-bold text-white hover:bg-emerald-800 cursor-pointer"
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                Mark Received
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {activeBill.data.status === 'charging' && (
                         <button
                           type="button"
-                          onClick={() => startEditingBill(activeBill)}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                          onClick={() => void markChargingReady(activeBill.data.id)}
+                          className="px-3 py-1.5 text-xs font-bold text-blue-800 bg-blue-50 hover:bg-blue-100 rounded-lg cursor-pointer"
                         >
-                          <Pencil className="w-3 h-3" />
-                          Edit Fee
+                          Mark All Ready
                         </button>
-                      </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => startEditingBill(activeBill)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        Edit Fee
+                      </button>
                     </div>
                   </div>
                 ) : (
@@ -1764,9 +1810,9 @@ export function UniversalBillScannerModal({
                       {pendingCombinedCharging.map(({ lineItem, ticket }) => (
                         <div
                           key={ticket.id}
-                          className="p-3.5 flex flex-wrap items-center justify-between gap-3"
+                          className="p-3.5 space-y-2 border-b border-slate-100 last:border-b-0"
                         >
-                          <div className="min-w-0">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
                             <p className="text-sm font-extrabold text-slate-900">
                               {ticket.batteryName}{' '}
                               {ticket.voltage ? (
@@ -1784,22 +1830,9 @@ export function UniversalBillScannerModal({
                               <span className="font-mono-num font-bold text-slate-900">
                                 {formatCurrency(ticket.amount, currency)}
                               </span>
-                              {' · '}
-                              <span
-                                className={
-                                  ticket.status === 'ready'
-                                    ? 'font-bold text-blue-700'
-                                    : 'font-bold text-amber-700'
-                                }
-                              >
-                                {ticket.status === 'ready'
-                                  ? 'READY FOR PICKUP'
-                                  : 'IN SHOP (CHARGING)'}
-                              </span>
+                              {' · '}{getChargingHandoverSummary(ticket).receivedCount}/
+                              {getChargingHandoverSummary(ticket).totalCount} received
                             </p>
-                          </div>
-
-                          <div className="flex items-center gap-2 shrink-0">
                             {ticket.status === 'charging' && (
                               <button
                                 type="button"
@@ -1809,18 +1842,51 @@ export function UniversalBillScannerModal({
                                 Mark Ready
                               </button>
                             )}
-                            {pendingCombinedCharging.length > 1 && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void deliverCombinedBillCharging(activeBill.data.id, [ticket.id])
-                                }
-                                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-extrabold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg cursor-pointer"
-                              >
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                Receive
-                              </button>
-                            )}
+                          </div>
+                          <div className="space-y-2">
+                            {resolveChargingBatteries(ticket)
+                              .filter((battery) => battery.handoverStatus !== 'received')
+                              .map((battery, index) => (
+                                <div
+                                  key={battery.id}
+                                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 p-2.5"
+                                >
+                                  <span className="text-xs font-semibold text-slate-800">
+                                    {battery.batteryName} ({battery.voltage}) ·{' '}
+                                    {formatCurrency(battery.amount, currency)}
+                                  </span>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <select
+                                      aria-label={`Payment status for battery ${index + 1}`}
+                                      value={batteryPaymentChoices[battery.id] ?? battery.paymentStatus}
+                                      onChange={(event) =>
+                                        setBatteryPaymentChoices((current) => ({
+                                          ...current,
+                                          [battery.id]: event.target.value as PaymentStatus,
+                                        }))
+                                      }
+                                      className="h-8 rounded-md border border-slate-300 bg-white px-2 text-[11px] font-semibold"
+                                    >
+                                      <option value="paid">Paid</option>
+                                      <option value="pending">Pending</option>
+                                    </select>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void deliverChargingTicket(
+                                          ticket.id,
+                                          battery.id,
+                                          batteryPaymentChoices[battery.id] ?? battery.paymentStatus
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-emerald-800 cursor-pointer"
+                                    >
+                                      <CheckCircle2 className="h-3.5 w-3.5" />
+                                      Receive
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
                           </div>
                         </div>
                       ))}
@@ -1828,28 +1894,6 @@ export function UniversalBillScannerModal({
                   </div>
                 )}
 
-                {/* Primary One-Click Handover CTA */}
-                <div className="space-y-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (activeBill.kind === 'charging') {
-                        void deliverChargingTicket(activeBill.data.id);
-                      } else {
-                        void deliverCombinedBillCharging(activeBill.data.id);
-                      }
-                    }}
-                    className="w-full h-12 inline-flex items-center justify-center gap-2 px-5 text-sm font-extrabold text-white bg-emerald-700 hover:bg-emerald-800 rounded-xl transition-colors cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-5 h-5" />
-                    <span>
-                      {activeBill.kind === 'charging' || pendingCombinedCharging.length === 1
-                        ? 'Mark Battery Received — Hand Over to Customer'
-                        : `Mark All ${pendingCombinedCharging.length} Batteries Received`}
-                      {activeBill.data.paymentStatus === 'pending' ? ' & Mark Paid' : ''}
-                    </span>
-                  </button>
-                </div>
 
                 <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-2">
                   <span className="text-[11px] text-slate-500">
@@ -1925,6 +1969,8 @@ export function UniversalBillScannerModal({
                             ? activeBill.data.amount
                             : activeBill.kind === 'return'
                             ? activeBill.data.refundAmount
+                            : activeBill.kind === 'terminal'
+                            ? activeBill.data.price
                             : activeBill.data.totalAmount,
                           currency
                         )}
@@ -2412,6 +2458,34 @@ export function UniversalBillScannerModal({
                         <p className="text-sm font-mono-num font-bold text-slate-900 mt-0.5">
                           {activeBill.data.litersLabel} × {activeBill.data.quantity} (@{' '}
                           {formatCurrency(activeBill.data.unitPrice, currency)})
+                        </p>
+                      </div>
+                    </>
+                  )}
+
+                  {activeBill.kind === 'terminal' && (
+                    <>
+                      <div>
+                        <p className="text-[11px] font-semibold text-slate-500">Terminal / Item</p>
+                        <p className="text-sm font-extrabold text-slate-900 mt-0.5">
+                          {activeBill.data.terminalName}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[11px] font-semibold text-slate-500">Quantity × Unit Price</p>
+                        <p className="text-sm font-mono-num font-bold text-slate-900 mt-0.5">
+                          {activeBill.data.quantity || 1} ×{' '}
+                          {formatCurrency(
+                            activeBill.data.unitPrice ??
+                              activeBill.data.price / (activeBill.data.quantity || 1),
+                            currency
+                          )}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[11px] font-semibold text-slate-500">Bill Reference</p>
+                        <p className="text-sm font-mono-num font-bold text-blue-700 mt-0.5">
+                          {getTerminalReceiptNo(activeBill.data)}
                         </p>
                       </div>
                     </>

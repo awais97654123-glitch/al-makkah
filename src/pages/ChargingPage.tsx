@@ -19,11 +19,22 @@ import {
   AlertTriangle,
   Clock,
   Smartphone,
+  Plus,
 } from 'lucide-react';
 import { useShop } from '../context/ShopContext';
-import type { ChargingTicket, PaymentStatus } from '../types/pos';
-import { formatCurrency, formatDateDisplay, getTodayDateString } from '../utils/validation';
+import type { ChargingBatteryItem, ChargingTicket, PaymentStatus } from '../types/pos';
+import {
+  formatCurrency,
+  formatDateDisplay,
+  generateDocId,
+  getTodayDateString,
+} from '../utils/validation';
 import { extractReceiptNoFromScan } from '../utils/qrBill';
+import {
+  getChargingHandoverSummary,
+  getChargingTicketPaymentStatus,
+  resolveChargingBatteries,
+} from '../utils/charging';
 import { ChargingScannerModal } from '../components/ChargingScannerModal';
 import { InventorySuggestInput } from '../components/InventorySuggestInput';
 
@@ -33,6 +44,24 @@ interface ChargingPageProps {
 }
 
 const BATTERY_SIZE_PRESETS = ['50', '65', '75', '100', '120', '150', '180', '200', '230', '250'];
+
+interface ChargingBatteryDraft {
+  id: string;
+  batteryName: string;
+  voltage: string;
+  serialNumber: string;
+  amount: string;
+}
+
+function createChargingBatteryDraft(): ChargingBatteryDraft {
+  return {
+    id: generateDocId('charge_item'),
+    batteryName: '',
+    voltage: '150',
+    serialNumber: '',
+    amount: '300',
+  };
+}
 
 function formatBatterySize(val: string): string {
   const clean = val.trim();
@@ -82,14 +111,17 @@ export const ChargingPage = React.memo(function ChargingPage({
   const [savingEdit, setSavingEdit] = useState(false);
   const [confirmDeleteTicket, setConfirmDeleteTicket] = useState(false);
   const [deletingTicket, setDeletingTicket] = useState(false);
+  const [batteryPaymentChoices, setBatteryPaymentChoices] = useState<Record<string, PaymentStatus>>(
+    {}
+  );
 
   // Manual Charging Drop-off Entry Form
   const [dropDate, setDropDate] = useState(getTodayDateString());
   const [customerName, setCustomerName] = useState('');
   const [mobileNumber, setMobileNumber] = useState('');
-  const [batteryName, setBatteryName] = useState('');
-  const [batterySize, setBatterySize] = useState('150');
-  const [amount, setAmount] = useState('300');
+  const [batteryRows, setBatteryRows] = useState<ChargingBatteryDraft[]>(() => [
+    createChargingBatteryDraft(),
+  ]);
   const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>('pending');
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -98,6 +130,14 @@ export const ChargingPage = React.memo(function ChargingPage({
     if (!selectedTicketId) return null;
     return chargingTickets.find((t) => t.id === selectedTicketId) || null;
   }, [chargingTickets, selectedTicketId]);
+  const selectedBatteries = useMemo(
+    () => (selectedTicket ? resolveChargingBatteries(selectedTicket) : []),
+    [selectedTicket]
+  );
+  const selectedHandover = useMemo(
+    () => (selectedTicket ? getChargingHandoverSummary(selectedTicket) : null),
+    [selectedTicket]
+  );
 
   useEffect(() => {
     setIsEditingTicket(false);
@@ -106,11 +146,19 @@ export const ChargingPage = React.memo(function ChargingPage({
       setEditAmount(String(selectedTicket.amount));
       setEditPaymentStatus(selectedTicket.paymentStatus);
       setEditNotes(selectedTicket.notes || '');
+      setBatteryPaymentChoices(
+        Object.fromEntries(
+          resolveChargingBatteries(selectedTicket).map((battery) => [
+            battery.id,
+            battery.paymentStatus,
+          ])
+        )
+      );
     }
   }, [selectedTicket?.id]);
 
   const handleOpenEditTicket = () => {
-    if (!selectedTicket || selectedTicket.status === 'delivered') return;
+    if (!selectedTicket || selectedHandover?.isComplete) return;
     setEditAmount(String(selectedTicket.amount));
     setEditPaymentStatus(selectedTicket.paymentStatus);
     setEditNotes(selectedTicket.notes || '');
@@ -168,14 +216,15 @@ export const ChargingPage = React.memo(function ChargingPage({
       );
 
       if (matched) {
+        const summary = getChargingHandoverSummary(matched);
         setSelectedTicketId(matched.id);
         setCameraScannerOpen(false);
         setPhysicalScanInput('');
         notify(
-          matched.status === 'delivered' ? 'info' : 'success',
-          matched.status === 'delivered'
-            ? `Bill ${matched.receiptNo} opened — already RECEIVED on ${formatDateDisplay(matched.deliveredDate)}.`
-            : `Bill ${matched.receiptNo} scanned — ${matched.customerName} (${matched.batteryName}).`
+          summary.isComplete ? 'info' : 'success',
+          summary.isComplete
+            ? `Bill ${matched.receiptNo} opened — all ${summary.totalCount} batteries already received.`
+            : `Bill ${matched.receiptNo} scanned — ${summary.receivedCount}/${summary.totalCount} batteries received.`
         );
         void logActivity({
           category: 'search',
@@ -240,10 +289,33 @@ export const ChargingPage = React.memo(function ChargingPage({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!customerName.trim() || !batteryName.trim()) {
-      notify('error', 'Please enter customer name and battery name.');
+    if (!customerName.trim()) {
+      notify('error', 'Please enter the customer name.');
       return;
     }
+    if (
+      batteryRows.length === 0 ||
+      batteryRows.length > 20 ||
+      batteryRows.some(
+        (battery) =>
+          !battery.batteryName.trim() ||
+          !Number.isFinite(Number(battery.amount)) ||
+          Number(battery.amount) < 0 ||
+          Number(battery.amount) > 1000000
+      ) ||
+      batteryRows.reduce((total, battery) => total + (Number(battery.amount) || 0), 0) >
+        1000000
+    ) {
+      notify('error', 'Enter a battery name and valid charging fee for each battery.');
+      return;
+    }
+
+    const batteries: ChargingBatteryItem[] = batteryRows.map((battery) => ({
+      batteryName: battery.batteryName.trim(),
+      voltage: formatBatterySize(battery.voltage),
+      serialNumber: battery.serialNumber.trim(),
+      amount: Number(battery.amount),
+    }));
 
     setSubmitting(true);
     try {
@@ -251,18 +323,18 @@ export const ChargingPage = React.memo(function ChargingPage({
         dropDate,
         customerName: customerName.trim(),
         mobileNumber: mobileNumber.trim(),
-        batteryName: batteryName.trim(),
-        voltage: formatBatterySize(batterySize),
-        amount: Math.max(0, Number(amount) || 0),
+        batteryName: batteries[0].batteryName,
+        voltage: batteries[0].voltage,
+        serialNumber: batteries[0].serialNumber,
+        batteries,
+        amount: batteries.reduce((total, battery) => total + battery.amount, 0),
         paymentStatus,
         notes: notes.trim(),
       });
       setCustomerName('');
       setMobileNumber('');
-      setBatteryName('');
+      setBatteryRows([createChargingBatteryDraft()]);
       setNotes('');
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Could not save charging ticket.');
     } finally {
       setSubmitting(false);
     }
@@ -277,15 +349,22 @@ export const ChargingPage = React.memo(function ChargingPage({
         ticket.customerName.toLowerCase().includes(q) ||
         ticket.mobileNumber.toLowerCase().includes(q) ||
         ticket.batteryName.toLowerCase().includes(q) ||
-        ticket.voltage.toLowerCase().includes(q)
+        ticket.voltage.toLowerCase().includes(q) ||
+        (ticket.batteries || []).some(
+          (battery) =>
+            battery.batteryName.toLowerCase().includes(q) ||
+            battery.voltage.toLowerCase().includes(q) ||
+            battery.serialNumber.toLowerCase().includes(q)
+        )
     );
   }, [chargingTickets, deferredSearch]);
 
   const filteredTickets = useMemo(() => {
     return searchMatchedTickets.filter((ticket) => {
-      if (statusFilter === 'not_received' && ticket.status === 'delivered') return false;
-      if (statusFilter === 'ready' && ticket.status !== 'ready') return false;
-      if (statusFilter === 'received' && ticket.status !== 'delivered') return false;
+      const handover = getChargingHandoverSummary(ticket);
+      if (statusFilter === 'not_received' && handover.isComplete) return false;
+      if (statusFilter === 'ready' && (ticket.status !== 'ready' || handover.isComplete)) return false;
+      if (statusFilter === 'received' && !handover.isComplete) return false;
       return true;
     });
   }, [searchMatchedTickets, statusFilter]);
@@ -293,16 +372,24 @@ export const ChargingPage = React.memo(function ChargingPage({
   const counts = useMemo(() => {
     const source = searchMatchedTickets;
     return {
-      notReceived: source.filter((t) => t.status !== 'delivered').length,
-      ready: source.filter((t) => t.status === 'ready').length,
-      charging: source.filter((t) => t.status === 'charging').length,
-      received: source.filter((t) => t.status === 'delivered').length,
+      notReceived: source.filter((t) => !getChargingHandoverSummary(t).isComplete).length,
+      ready: source.filter(
+        (t) => t.status === 'ready' && !getChargingHandoverSummary(t).isComplete
+      ).length,
+      charging: source.filter(
+        (t) => t.status === 'charging' && !getChargingHandoverSummary(t).isComplete
+      ).length,
+      received: source.filter((t) => getChargingHandoverSummary(t).isComplete).length,
       all: source.length,
     };
   }, [searchMatchedTickets]);
 
   const inputBase =
     'w-full h-10 px-3.5 text-sm text-slate-900 placeholder:text-slate-400 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 transition-colors';
+  const totalChargingFee = batteryRows.reduce(
+    (total, battery) => total + (Number(battery.amount) || 0),
+    0
+  );
 
   return (
     <div className="space-y-5">
@@ -481,109 +568,215 @@ export const ChargingPage = React.memo(function ChargingPage({
             </div>
           </div>
 
-          {/* Battery Name & Drop Date */}
-          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5">
-            <div className="sm:col-span-7">
-              <label
-                htmlFor="chg-battery"
-                className="block text-xs font-semibold text-slate-700 mb-1.5"
+          <section className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-bold text-slate-800">Batteries on this bill</h3>
+                <p className="text-[11px] text-slate-500">One customer and one QR bill for all batteries</p>
+              </div>
+              <button
+                type="button"
+                disabled={batteryRows.length >= 20}
+                onClick={() => setBatteryRows((rows) => [...rows, createChargingBatteryDraft()])}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg disabled:opacity-50 cursor-pointer"
               >
-                Battery Name / Model <span className="text-red-600">*</span>
-              </label>
-              <InventorySuggestInput
-                id="chg-battery"
-                required
-                value={batteryName}
-                onChange={setBatteryName}
-                inventory={inventory}
-                currency={currency}
-                showPrice={false}
-                onSelectItem={(item) => {
-                  setBatteryName(item.batteryName);
-                  if (item.capacityAh) setBatterySize(item.capacityAh);
-                }}
-                placeholder="Type battery name..."
-                className={inputBase}
-              />
+                <Plus className="w-3.5 h-3.5" />
+                Add Battery
+              </button>
             </div>
 
-            <div className="sm:col-span-5">
-              <label
-                htmlFor="chg-date"
-                className="block text-xs font-semibold text-slate-700 mb-1.5"
+            {batteryRows.map((battery, index) => (
+              <div
+                key={battery.id}
+                className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-3"
               >
-                Date
-              </label>
-              <input
-                id="chg-date"
-                type="date"
-                required
-                value={dropDate}
-                onChange={(e) => setDropDate(e.target.value)}
-                className={`${inputBase} font-mono-num`}
-              />
-            </div>
-          </div>
+                <div className="flex items-center justify-between">
+                  <p className="text-xs font-bold text-slate-700">Battery {index + 1}</p>
+                  {batteryRows.length > 1 && (
+                    <button
+                      type="button"
+                      aria-label={`Remove battery ${index + 1}`}
+                      onClick={() =>
+                        setBatteryRows((rows) => rows.filter((row) => row.id !== battery.id))
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-50 rounded-md cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Remove
+                    </button>
+                  )}
+                </div>
 
-          {/* Battery Size / Capacity (100, 150, 200 Ah quick select + custom) */}
+                <div>
+                  <label
+                    htmlFor={`chg-battery-${battery.id}`}
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    Battery Name / Model <span className="text-red-600">*</span>
+                  </label>
+                  <InventorySuggestInput
+                    id={`chg-battery-${battery.id}`}
+                    required
+                    value={battery.batteryName}
+                    onChange={(value) =>
+                      setBatteryRows((rows) =>
+                        rows.map((row) =>
+                          row.id === battery.id ? { ...row, batteryName: value } : row
+                        )
+                      )
+                    }
+                    inventory={inventory}
+                    currency={currency}
+                    showPrice={false}
+                    onSelectItem={(item) =>
+                      setBatteryRows((rows) =>
+                        rows.map((row) =>
+                          row.id === battery.id
+                            ? {
+                                ...row,
+                                batteryName: item.batteryName,
+                                voltage: item.capacityAh || row.voltage,
+                              }
+                            : row
+                        )
+                      )
+                    }
+                    placeholder="Type battery name..."
+                    className={inputBase}
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor={`chg-size-${battery.id}`}
+                      className="block text-xs font-semibold text-slate-700 mb-1.5"
+                    >
+                      Size / Type
+                    </label>
+                    <div className="flex flex-wrap gap-1 mb-1.5">
+                      {BATTERY_SIZE_PRESETS.map((size) => (
+                        <button
+                          key={size}
+                          type="button"
+                          onClick={() =>
+                            setBatteryRows((rows) =>
+                              rows.map((row) =>
+                                row.id === battery.id ? { ...row, voltage: size } : row
+                              )
+                            )
+                          }
+                          className={`px-1.5 py-0.5 text-[10px] font-mono-num font-semibold rounded border cursor-pointer ${
+                            battery.voltage === size
+                              ? 'bg-blue-700 text-white border-blue-700'
+                              : 'bg-white text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          {size}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      id={`chg-size-${battery.id}`}
+                      type="text"
+                      required
+                      maxLength={30}
+                      value={battery.voltage}
+                      onChange={(event) =>
+                        setBatteryRows((rows) =>
+                          rows.map((row) =>
+                            row.id === battery.id ? { ...row, voltage: event.target.value } : row
+                          )
+                        )
+                      }
+                      placeholder="e.g. 150 Ah"
+                      className={`${inputBase} font-mono-num`}
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor={`chg-serial-${battery.id}`}
+                      className="block text-xs font-semibold text-slate-700 mb-1.5"
+                    >
+                      Serial Number <span className="text-slate-400">(optional)</span>
+                    </label>
+                    <input
+                      id={`chg-serial-${battery.id}`}
+                      type="text"
+                      maxLength={80}
+                      value={battery.serialNumber}
+                      onChange={(event) =>
+                        setBatteryRows((rows) =>
+                          rows.map((row) =>
+                            row.id === battery.id
+                              ? { ...row, serialNumber: event.target.value }
+                              : row
+                          )
+                        )
+                      }
+                      placeholder="Battery serial"
+                      className={`${inputBase} font-mono-num`}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor={`chg-fee-${battery.id}`}
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    Charging Fee ({currency}) <span className="text-red-600">*</span>
+                  </label>
+                  <input
+                    id={`chg-fee-${battery.id}`}
+                    type="number"
+                    min={0}
+                    max={1000000}
+                    step="any"
+                    required
+                    value={battery.amount}
+                    onChange={(event) =>
+                      setBatteryRows((rows) =>
+                        rows.map((row) =>
+                          row.id === battery.id ? { ...row, amount: event.target.value } : row
+                        )
+                      )
+                    }
+                    className={`${inputBase} font-mono-num font-semibold`}
+                  />
+                </div>
+              </div>
+            ))}
+          </section>
+
           <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <label
-                htmlFor="chg-size"
-                className="block text-xs font-semibold text-slate-700"
-              >
-                Battery Size (Ah / Type) <span className="text-red-600">*</span>
-              </label>
-              <span className="text-[11px] text-slate-400">Select or type</span>
-            </div>
-            <div className="flex flex-wrap gap-1.5 mb-2">
-              {BATTERY_SIZE_PRESETS.map((size) => (
-                <button
-                  key={size}
-                  type="button"
-                  onClick={() => setBatterySize(size)}
-                  className={`px-2.5 py-1 text-xs font-mono-num font-semibold rounded-md border transition-colors cursor-pointer ${
-                    batterySize === size
-                      ? 'bg-blue-700 text-white border-blue-700'
-                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-slate-400 hover:bg-white'
-                  }`}
-                >
-                  {size}
-                </button>
-              ))}
-            </div>
+            <label
+              htmlFor="chg-date"
+              className="block text-xs font-semibold text-slate-700 mb-1.5"
+            >
+              Drop-off Date
+            </label>
             <input
-              id="chg-size"
-              type="text"
+              id="chg-date"
+              type="date"
               required
-              maxLength={30}
-              value={batterySize}
-              onChange={(e) => setBatterySize(e.target.value)}
-              placeholder="e.g. 100, 150, 200 Ah"
+              value={dropDate}
+              onChange={(e) => setDropDate(e.target.value)}
               className={`${inputBase} font-mono-num`}
             />
           </div>
 
           {/* Charging Fee & Payment Status */}
           <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5">
-            <div className="sm:col-span-5">
-              <label
-                htmlFor="chg-fee"
-                className="block text-xs font-semibold text-slate-700 mb-1.5"
-              >
-                Charging Fee ({currency}) <span className="text-red-600">*</span>
-              </label>
-              <input
-                id="chg-fee"
-                type="number"
-                min={0}
-                step="any"
-                required
-                value={amount}
-                onChange={(e) => setAmount(e.target.value)}
-                placeholder="300"
-                className={`${inputBase} font-mono-num font-semibold`}
-              />
+            <div className="sm:col-span-5 p-3 rounded-lg bg-blue-50 border border-blue-100">
+              <p className="text-xs font-semibold text-blue-900">One Bill Total</p>
+              <p className="mt-1 text-lg font-extrabold font-mono-num text-blue-950">
+                {formatCurrency(totalChargingFee, currency)}
+              </p>
+              <p className="text-[11px] text-blue-700">
+                Total for {batteryRows.length === 1 ? '1 battery' : `${batteryRows.length} batteries`}
+              </p>
             </div>
 
             <div className="sm:col-span-7">
@@ -779,7 +972,10 @@ export const ChargingPage = React.memo(function ChargingPage({
           ) : (
             <div className="divide-y divide-slate-100 max-h-[calc(100vh-17rem)] overflow-y-auto">
               {filteredTickets.map((ticket) => {
-                const isReceived = ticket.status === 'delivered';
+                const handover = getChargingHandoverSummary(ticket);
+                const isReceived = handover.isComplete;
+                const isPartiallyReceived = handover.receivedCount > 0 && !isReceived;
+                const batteries = resolveChargingBatteries(ticket);
                 return (
                   <div
                     key={ticket.id}
@@ -801,6 +997,10 @@ export const ChargingPage = React.memo(function ChargingPage({
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 border-2 border-emerald-700 text-emerald-800 bg-emerald-50 text-[10px] font-black uppercase tracking-wider rounded -rotate-1">
                             <Stamp className="w-3 h-3" />
                             RECEIVED {ticket.deliveredDate ? `· ${formatDateDisplay(ticket.deliveredDate)}` : ''}
+                          </span>
+                        ) : isPartiallyReceived ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 border border-amber-400 text-amber-800 bg-amber-50 text-[10px] font-extrabold uppercase tracking-wider rounded">
+                            PARTIAL · {handover.receivedCount}/{handover.totalCount} RECEIVED
                           </span>
                         ) : (
                           <>
@@ -829,13 +1029,23 @@ export const ChargingPage = React.memo(function ChargingPage({
                       </p>
 
                       <p className="text-xs text-slate-700">
-                        <span className="font-semibold text-slate-900">{ticket.batteryName}</span>{' '}
-                        · <span className="font-mono-num font-semibold">{ticket.voltage}</span> ·{' '}
+                        <span className="font-semibold text-slate-900">
+                          {batteries
+                            .map((battery) => {
+                              const receivedLabel =
+                                battery.handoverStatus === 'received' ? ' · RECEIVED' : '';
+                              return `${battery.batteryName} ${battery.voltage}${
+                                battery.serialNumber ? ` · SN ${battery.serialNumber}` : ''
+                              }${receivedLabel}`;
+                            })
+                            .join(' / ')}
+                        </span>{' '}
+                        ·{' '}
                         <span className="font-mono-num font-bold text-slate-900">
                           {formatCurrency(ticket.amount, currency)}
                         </span>{' '}
                         <span className="text-slate-500">
-                          ({ticket.paymentStatus === 'paid' ? 'Paid' : 'Pay on Pickup'})
+                          ({getChargingTicketPaymentStatus(ticket) === 'paid' ? 'Paid' : 'Payment pending'})
                         </span>
                       </p>
 
@@ -854,17 +1064,6 @@ export const ChargingPage = React.memo(function ChargingPage({
                         <Eye className="w-3.5 h-3.5" />
                         Open Bill
                       </button>
-
-                      {!isReceived && (
-                        <button
-                          type="button"
-                          onClick={() => void deliverChargingTicket(ticket.id)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          Mark Received
-                        </button>
-                      )}
 
                       <button
                         type="button"
@@ -903,7 +1102,7 @@ export const ChargingPage = React.memo(function ChargingPage({
                 </h3>
               </div>
               <div className="flex items-center gap-1.5">
-                {selectedTicket.status !== 'delivered' && (
+                {!selectedHandover?.isComplete && (
                   <button
                     type="button"
                     onClick={() =>
@@ -933,7 +1132,7 @@ export const ChargingPage = React.memo(function ChargingPage({
             {/* Modal Body */}
             <div className="p-5 sm:p-6 space-y-5 relative">
               {/* BOLD RECEIVED RUBBER STAMP OR NOT RECEIVED BANNER */}
-              {selectedTicket.status === 'delivered' ? (
+              {selectedHandover?.isComplete ? (
                 <div className="flex justify-center py-2">
                   <div className="border-4 border-emerald-700 rounded-xl p-1 -rotate-2 bg-emerald-50/90 shadow-xs">
                     <div className="border-2 border-emerald-700 rounded-lg px-6 py-2.5 text-center">
@@ -944,13 +1143,22 @@ export const ChargingPage = React.memo(function ChargingPage({
                         </span>
                       </div>
                       <p className="text-[11px] font-mono-num font-bold text-emerald-800 mt-0.5 uppercase">
-                        Battery Handed Over to Customer
+                        All {selectedHandover.totalCount} Batteries Handed Over
                         {selectedTicket.deliveredDate
                           ? ` · ${formatDateDisplay(selectedTicket.deliveredDate)}`
                           : ''}
                       </p>
                     </div>
                   </div>
+                </div>
+              ) : selectedHandover && selectedHandover.receivedCount > 0 ? (
+                <div className="px-4 py-2.5 bg-amber-50 border border-amber-300 rounded-xl flex items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-amber-800">
+                    PARTIALLY RECEIVED
+                  </span>
+                  <span className="text-[11px] font-bold text-amber-900">
+                    {selectedHandover.receivedCount} of {selectedHandover.totalCount} batteries handed over
+                  </span>
                 </div>
               ) : (
                 <div className="px-4 py-2.5 bg-red-50 border border-red-200 rounded-xl flex items-center justify-between gap-2">
@@ -964,7 +1172,7 @@ export const ChargingPage = React.memo(function ChargingPage({
                 </div>
               )}
 
-              {isEditingTicket && selectedTicket.status !== 'delivered' ? (
+              {isEditingTicket && !selectedHandover?.isComplete ? (
                 <form
                   onSubmit={handleSaveTicketEdit}
                   className="p-4 bg-blue-50/60 border border-blue-200 rounded-xl space-y-3"
@@ -1056,14 +1264,73 @@ export const ChargingPage = React.memo(function ChargingPage({
                       </p>
                     </div>
 
-                    <div>
+                    <div className="sm:col-span-2">
                       <p className="text-[11px] font-semibold text-slate-500 flex items-center gap-1">
-                        <Zap className="w-3 h-3" /> Battery Name &amp; Size
+                        <Zap className="w-3 h-3" /> Batteries on this bill
                       </p>
-                      <p className="text-sm font-extrabold text-slate-900 mt-0.5">
-                        {selectedTicket.batteryName}{' '}
-                        <span className="font-mono-num text-blue-700">({selectedTicket.voltage})</span>
-                      </p>
+                      <div className="mt-1 space-y-1">
+                        {selectedBatteries.map((battery, index) => (
+                          <div
+                            key={battery.id}
+                            className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 rounded-lg border border-slate-200 bg-white p-3"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold text-slate-900">
+                                {index + 1}. {battery.batteryName}{' '}
+                                <span className="font-mono-num text-blue-700">({battery.voltage})</span>
+                              </p>
+                              {battery.serialNumber && (
+                                <p className="font-mono-num text-xs text-slate-500">
+                                  Serial: {battery.serialNumber}
+                                </p>
+                              )}
+                              <p className="mt-0.5 text-xs font-bold text-slate-700">
+                                {formatCurrency(battery.amount, currency)} ·{' '}
+                                {battery.paymentStatus === 'paid' ? 'PAID' : 'PAYMENT PENDING'}
+                              </p>
+                            </div>
+                            {battery.handoverStatus === 'received' ? (
+                              <span className="shrink-0 rounded-md bg-emerald-100 px-2.5 py-1 text-[11px] font-extrabold text-emerald-800">
+                                RECEIVED
+                                {battery.deliveredDate
+                                  ? ` · ${formatDateDisplay(battery.deliveredDate)}`
+                                  : ''}
+                              </span>
+                            ) : (
+                              <div className="flex flex-wrap items-center gap-2">
+                                <select
+                                  aria-label={`Payment status for battery ${index + 1}`}
+                                  value={batteryPaymentChoices[battery.id] ?? battery.paymentStatus}
+                                  onChange={(event) =>
+                                    setBatteryPaymentChoices((current) => ({
+                                      ...current,
+                                      [battery.id]: event.target.value as PaymentStatus,
+                                    }))
+                                  }
+                                  className="h-9 rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold"
+                                >
+                                  <option value="paid">Fee Paid</option>
+                                  <option value="pending">Fee Pending</option>
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void deliverChargingTicket(
+                                      selectedTicket.id,
+                                      battery.id,
+                                      batteryPaymentChoices[battery.id] ?? battery.paymentStatus
+                                    )
+                                  }
+                                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-xs font-bold text-white hover:bg-emerald-800 cursor-pointer"
+                                >
+                                  <CheckCircle2 className="h-3.5 w-3.5" />
+                                  Mark Received
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
                     </div>
 
                     <div>
@@ -1087,25 +1354,29 @@ export const ChargingPage = React.memo(function ChargingPage({
                       <p className="text-xs font-bold mt-1">
                         <span
                           className={
-                            selectedTicket.paymentStatus === 'paid'
+                            getChargingTicketPaymentStatus(selectedTicket) === 'paid'
                               ? 'text-emerald-700'
                               : 'text-amber-700'
                           }
                         >
-                          {selectedTicket.paymentStatus === 'paid' ? 'PAID' : 'PAY ON PICKUP'}
+                          {getChargingTicketPaymentStatus(selectedTicket) === 'paid'
+                            ? 'PAID'
+                            : 'PAYMENT PENDING'}
                         </span>
                         <span className="text-slate-400"> · </span>
                         <span
                           className={
-                            selectedTicket.status === 'delivered'
+                            selectedHandover?.isComplete
                               ? 'text-emerald-800'
                               : selectedTicket.status === 'ready'
                               ? 'text-blue-700'
                               : 'text-amber-700'
                           }
                         >
-                          {selectedTicket.status === 'delivered'
+                          {selectedHandover?.isComplete
                             ? 'RECEIVED (OUT OF SHOP)'
+                            : selectedHandover && selectedHandover.receivedCount > 0
+                            ? `PARTIALLY RECEIVED (${selectedHandover.receivedCount}/${selectedHandover.totalCount})`
                             : selectedTicket.status === 'ready'
                             ? 'READY IN SHOP'
                             : 'CHARGING IN SHOP'}
@@ -1122,20 +1393,8 @@ export const ChargingPage = React.memo(function ChargingPage({
                   )}
 
                   {/* Primary Action: Mark Battery Received (Hand Over to Customer) */}
-                  {selectedTicket.status !== 'delivered' ? (
+                  {!selectedHandover?.isComplete ? (
                     <div className="space-y-2.5 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => void deliverChargingTicket(selectedTicket.id)}
-                        className="w-full h-12 inline-flex items-center justify-center gap-2 px-5 text-sm font-extrabold text-white bg-emerald-700 hover:bg-emerald-800 rounded-xl transition-colors cursor-pointer"
-                      >
-                        <CheckCircle2 className="w-5 h-5" />
-                        <span>
-                          Mark Received — Hand Over Battery to Customer
-                          {selectedTicket.paymentStatus === 'pending' ? ' & Collect Fee' : ''}
-                        </span>
-                      </button>
-
                       {selectedTicket.status === 'charging' && (
                         <button
                           type="button"
@@ -1150,7 +1409,7 @@ export const ChargingPage = React.memo(function ChargingPage({
                   ) : (
                     <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-center">
                       <p className="text-xs font-semibold text-emerald-900">
-                        This battery has already been handed over to the customer and marked RECEIVED in shop records.
+                        All batteries on this bill have been handed over. Each battery’s payment status is recorded separately.
                       </p>
                     </div>
                   )}

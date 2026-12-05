@@ -1,15 +1,19 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
+  clearIndexedDbPersistence,
   doc,
+  enableNetwork,
   getDocFromServer,
   getFirestore,
   initializeFirestore,
   memoryLocalCache,
   persistentLocalCache,
   persistentMultipleTabManager,
+  terminate,
   type Firestore,
   type FirestoreSettings,
+  waitForPendingWrites,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -52,6 +56,30 @@ export const db = createFirestoreClient();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export async function reconnectFirestoreNetwork(): Promise<void> {
+  await enableNetwork(db);
+}
+
+export async function flushPendingFirestoreWrites(timeoutMs = 5000): Promise<void> {
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(
+      () => reject(new Error(`Firestore writes did not flush within ${timeoutMs}ms.`)),
+      timeoutMs
+    );
+  });
+  try {
+    await Promise.race([waitForPendingWrites(db), timeout]);
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+  }
+}
+
+export async function purgeFirestoreLocalCache(): Promise<void> {
+  await terminate(db);
+  await clearIndexedDbPersistence(db);
+}
 
 export enum OperationType {
   CREATE = 'create',
