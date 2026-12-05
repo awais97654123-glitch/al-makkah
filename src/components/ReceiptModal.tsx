@@ -795,6 +795,7 @@ export function ReceiptModal() {
     chargingTickets,
     combinedBills,
     deliverChargingTicket,
+    undoChargingBatteryHandover,
     deliverCombinedBillCharging,
     notify,
     logActivity,
@@ -812,11 +813,13 @@ export function ReceiptModal() {
   const [chargingPaymentChoices, setChargingPaymentChoices] = useState<
     Record<string, 'paid' | 'pending'>
   >({});
+  const [undoingBatteryId, setUndoingBatteryId] = useState<string | null>(null);
 
   const hiddenQrCanvasRef = useRef<HTMLDivElement | null>(null);
   const printPortalRef = useRef<HTMLDivElement | null>(null);
   const printingLockRef = useRef(false);
   const lastAutoPrintedKeyRef = useRef<string | null>(null);
+  const undoHandoverLockRef = useRef(false);
 
   const handleSelectPaperSize = (size: PrintPaperSize) => {
     setPaperSize(size);
@@ -1274,6 +1277,30 @@ export function ReceiptModal() {
     (!!chargingHandover && chargingHandover.receivedCount === 0) || combinedHasPendingCharging;
   const chargingRows =
     liveReceipt.kind === 'charging' ? resolveChargingBatteries(liveReceipt.data) : [];
+  const handleUndoReceivedBattery = async (batteryId: string) => {
+    if (
+      liveReceipt.kind !== 'charging' ||
+      undoHandoverLockRef.current
+    ) {
+      return;
+    }
+    if (
+      !window.confirm(
+        'Are you sure you want to mark this battery as Unreceived? Its previous handover status will be reversed.'
+      )
+    ) {
+      return;
+    }
+
+    undoHandoverLockRef.current = true;
+    setUndoingBatteryId(batteryId);
+    try {
+      await undoChargingBatteryHandover(liveReceipt.data.id, batteryId);
+    } finally {
+      undoHandoverLockRef.current = false;
+      setUndoingBatteryId(null);
+    }
+  };
   const liveBatteryWarranty =
     liveReceipt.kind === 'battery' ? evaluateBatteryWarranty(liveReceipt.data) : null;
   const isWarrantyOut =
@@ -1622,11 +1649,9 @@ export function ReceiptModal() {
                 Press <kbd className="font-mono-num font-bold text-slate-600">Enter</kbd> to print ·{' '}
                 <kbd className="font-mono-num font-bold text-slate-600">Esc</kbd> to close
               </span>
-              {hasPendingCharging && liveReceipt.kind === 'charging' && (
+              {liveReceipt.kind === 'charging' && chargingRows.length > 0 && (
                 <div className="flex flex-wrap items-center gap-2">
-                  {chargingRows
-                    .filter((battery) => battery.handoverStatus !== 'received')
-                    .map((battery) => (
+                  {chargingRows.map((battery) => (
                       <div
                         key={battery.id}
                         className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-1.5"
@@ -1634,34 +1659,47 @@ export function ReceiptModal() {
                         <span className="px-1 text-[11px] font-semibold text-slate-700">
                           {battery.batteryName} · {formatReceiptNumber(battery.amount)}
                         </span>
-                        <select
-                          aria-label={`Payment status for ${battery.batteryName}`}
-                          value={chargingPaymentChoices[battery.id] ?? battery.paymentStatus}
-                          onChange={(event) =>
-                            setChargingPaymentChoices((current) => ({
-                              ...current,
-                              [battery.id]: event.target.value as 'paid' | 'pending',
-                            }))
-                          }
-                          className="h-8 rounded-md border border-slate-300 bg-white px-2 text-[11px] font-semibold"
-                        >
-                          <option value="paid">Paid</option>
-                          <option value="pending">Pending</option>
-                        </select>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void deliverChargingTicket(
-                              liveReceipt.data.id,
-                              battery.id,
-                              chargingPaymentChoices[battery.id] ?? battery.paymentStatus
-                            )
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-800 cursor-pointer"
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          Receive
-                        </button>
+                        {battery.handoverStatus === 'received' ? (
+                          <button
+                            type="button"
+                            disabled={undoingBatteryId !== null}
+                            onClick={() => void handleUndoReceivedBattery(battery.id)}
+                            className="inline-flex items-center rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-bold text-amber-900 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            {undoingBatteryId === battery.id ? 'Updating…' : 'Undo Received'}
+                          </button>
+                        ) : (
+                          <>
+                            <select
+                              aria-label={`Payment status for ${battery.batteryName}`}
+                              value={chargingPaymentChoices[battery.id] ?? battery.paymentStatus}
+                              onChange={(event) =>
+                                setChargingPaymentChoices((current) => ({
+                                  ...current,
+                                  [battery.id]: event.target.value as 'paid' | 'pending',
+                                }))
+                              }
+                              className="h-8 rounded-md border border-slate-300 bg-white px-2 text-[11px] font-semibold"
+                            >
+                              <option value="paid">Paid</option>
+                              <option value="pending">Pending</option>
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void deliverChargingTicket(
+                                  liveReceipt.data.id,
+                                  battery.id,
+                                  chargingPaymentChoices[battery.id] ?? battery.paymentStatus
+                                )
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-800 cursor-pointer"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              Receive
+                            </button>
+                          </>
+                        )}
                       </div>
                     ))}
                 </div>

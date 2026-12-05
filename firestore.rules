@@ -284,15 +284,21 @@ service cloud.firestore {
 
     function isValidRemoteScannerSession(data) {
       return data.keys().hasAll([
-          'ownerId', 'shopName', 'pairSecret', 'status', 'createdAt', 'updatedAt'
+          'ownerId', 'shopName', 'pairTokenHash', 'claimDeviceId', 'claimProof', 'claimExpiresAt',
+          'status', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'shopName', 'pairSecret', 'status', 'createdAt', 'updatedAt'
+          'ownerId', 'shopName', 'pairTokenHash', 'claimDeviceId', 'claimProof', 'claimExpiresAt',
+          'status', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
         && data.shopName is string && data.shopName.size() >= 1 && data.shopName.size() <= 100
-        && data.pairSecret is string && data.pairSecret.size() >= 24 && data.pairSecret.size() <= 64
-        && data.pairSecret.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.pairTokenHash is string && data.pairTokenHash.matches('^[a-f0-9]{64}$')
+        && data.claimDeviceId is string && data.claimDeviceId.size() <= 64
+        && (data.claimDeviceId == '' || data.claimDeviceId.matches('^[a-zA-Z0-9_\\-]{24,64}$'))
+        && data.claimProof is string
+        && (data.claimProof == '' || data.claimProof == data.pairTokenHash)
+        && data.claimExpiresAt is timestamp
         && data.status in ['active', 'closed']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -300,14 +306,16 @@ service cloud.firestore {
 
     function isValidRemoteScanEvent(data) {
       return data.keys().hasAll([
-          'ownerId', 'pairSecret', 'eventType', 'scanCode', 'deviceLabel', 'createdAt'
+          'ownerId', 'pairTokenHash', 'claimDeviceId', 'eventType', 'scanCode',
+          'deviceLabel', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'pairSecret', 'eventType', 'scanCode', 'deviceLabel', 'createdAt'
+          'ownerId', 'pairTokenHash', 'claimDeviceId', 'eventType', 'scanCode',
+          'deviceLabel', 'createdAt'
         ])
         && data.ownerId is string && isValidId(data.ownerId)
-        && data.pairSecret is string && data.pairSecret.size() >= 24 && data.pairSecret.size() <= 64
-        && data.pairSecret.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.pairTokenHash is string && data.pairTokenHash.matches('^[a-f0-9]{64}$')
+        && data.claimDeviceId is string && data.claimDeviceId.matches('^[a-zA-Z0-9_\\-]{24,64}$')
         && data.eventType in ['connect', 'scan']
         && data.scanCode is string && data.scanCode.size() <= 600
         && data.deviceLabel is string && data.deviceLabel.size() <= 60
@@ -614,12 +622,21 @@ service cloud.firestore {
           && isValidId(ticketId)
           && isValidChargingTicket(incoming())
           && existing().ownerId == request.auth.uid
-          && existing().status != 'delivered'
           && incoming().ownerId == existing().ownerId
           && incoming().receiptNo == existing().receiptNo
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
+            // Action 0: Reverse one received battery without changing payment fields
+            (
+              existing().status == 'delivered'
+              && incoming().status == 'ready'
+              && incoming().deliveredDate == ''
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'batteryStates', 'deliveredDate', 'updatedAt'
+              ])
+              && incoming().diff(existing()).affectedKeys().hasAny(['batteryStates'])
+            ) ||
             // Action 1: Mark Ready for Pickup
             (
               existing().status == 'charging'
@@ -628,6 +645,8 @@ service cloud.firestore {
             ) ||
             // Action 2: Deliver Battery to Customer (Terminal State)
             (
+              existing().status != 'delivered'
+              &&
               incoming().status == 'delivered'
               && incoming().paymentStatus in ['paid', 'pending']
               && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -636,6 +655,8 @@ service cloud.firestore {
             ) ||
             // Action 3: Collect Payment or Edit Bill while Active
             (
+              existing().status != 'delivered'
+              &&
               incoming().status == existing().status
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'paymentStatus', 'amount', 'batteries', 'batteryStates', 'paidCash', 'paidBank', 'paidScrap', 'notes', 'updatedAt'
@@ -996,9 +1017,7 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // Ephemeral Mobile-Camera-to-PC Wireless Scanner Pairing Sessions
-    // Zero PII stored; paired phone can ONLY push a scan event if it holds
-    // the exact 192-bit pairSecret from the PC's Pairing QR code while active.
+    // Mobile scanner sessions use a short QR claim window and a one-device claim.
     // =========================================================================
     match /remoteScanners/{sessionId} {
       allow get: if isVerifiedUser()
@@ -1014,24 +1033,50 @@ service cloud.firestore {
         && incoming().status == 'active'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
+        && incoming().claimDeviceId == ''
+        && incoming().claimExpiresAt > request.time
+        && incoming().claimExpiresAt <= request.time + duration.value(5, 'm')
         && isShopOwner(incoming().ownerId);
 
-      allow update: if isVerifiedUser()
-        && isValidId(sessionId)
-        && isValidRemoteScannerSession(incoming())
-        && existing().ownerId == request.auth.uid
-        && existing().status == 'active'
-        && incoming().ownerId == existing().ownerId
-        && incoming().pairSecret == existing().pairSecret
-        && incoming().shopName == existing().shopName
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          // Action: Close / Disconnect Mobile Scanner Session (Terminal State)
-          incoming().status == 'closed'
+      allow update: if (
+          isVerifiedUser()
+          && isValidId(sessionId)
+          && isValidRemoteScannerSession(incoming())
+          && existing().ownerId == request.auth.uid
+          && existing().status == 'active'
+          && incoming().ownerId == existing().ownerId
+          && incoming().pairTokenHash == existing().pairTokenHash
+          && incoming().shopName == existing().shopName
+          && incoming().claimDeviceId == existing().claimDeviceId
+          && incoming().claimProof == existing().claimProof
+          && incoming().claimExpiresAt == existing().claimExpiresAt
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().status == 'closed'
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-        )
-        && isShopOwner(existing().ownerId);
+          && isShopOwner(existing().ownerId)
+        ) || (
+          isValidId(sessionId)
+          && existing().status == 'active'
+          && incoming().ownerId == existing().ownerId
+          && incoming().pairTokenHash == existing().pairTokenHash
+          && incoming().shopName == existing().shopName
+          && incoming().claimProof == existing().pairTokenHash
+          && (existing().claimProof == '' || existing().claimProof == incoming().claimProof)
+          && incoming().claimExpiresAt == existing().claimExpiresAt
+          && incoming().createdAt == existing().createdAt
+          && incoming().status == existing().status
+          && incoming().claimDeviceId is string
+          && incoming().claimDeviceId.matches('^[a-zA-Z0-9_\\-]{24,64}$')
+          && (
+            existing().claimDeviceId == incoming().claimDeviceId
+            || (existing().claimDeviceId == '' && request.time < existing().claimExpiresAt)
+          )
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'claimDeviceId', 'claimProof', 'updatedAt'
+          ])
+        );
 
       allow delete: if isVerifiedUser()
         && isValidId(sessionId)
@@ -1056,7 +1101,8 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/remoteScanners/$(sessionId))
           && get(/databases/$(database)/documents/remoteScanners/$(sessionId)).data.status == 'active'
           && get(/databases/$(database)/documents/remoteScanners/$(sessionId)).data.ownerId == incoming().ownerId
-          && get(/databases/$(database)/documents/remoteScanners/$(sessionId)).data.pairSecret == incoming().pairSecret
+          && get(/databases/$(database)/documents/remoteScanners/$(sessionId)).data.pairTokenHash == incoming().pairTokenHash
+          && get(/databases/$(database)/documents/remoteScanners/$(sessionId)).data.claimDeviceId == incoming().claimDeviceId
           && request.time < get(/databases/$(database)/documents/remoteScanners/$(sessionId)).data.createdAt + duration.value(48, 'h');
 
         allow update: if false;

@@ -503,7 +503,17 @@ export const Layout = React.memo(function Layout({
   isNavigating = false,
   children,
 }: LayoutProps) {
-  const { user, shopProfile, chargingTickets, inventory, warrantyClaims, logout } = useShop();
+  const {
+    user,
+    shopProfile,
+    chargingTickets,
+    inventory,
+    warrantyClaims,
+    firestoreSyncStatus,
+    firestoreSyncError,
+    retryFirestoreSync,
+    logout,
+  } = useShop();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifMenuOpen, setNotifMenuOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
@@ -681,6 +691,47 @@ export const Layout = React.memo(function Layout({
 
           {/* ZONE 3 (RIGHT): Compact Notification Bell + Compact Profile Avatar Trigger */}
           <div className="flex items-center gap-1.5 shrink-0">
+            <div
+              role="status"
+              aria-live="polite"
+              aria-label={firestoreSyncError || `Cloud sync ${firestoreSyncStatus}`}
+              title={firestoreSyncError || `Cloud sync: ${firestoreSyncStatus}`}
+              className="inline-flex items-center gap-1.5 px-1.5 text-[10px] font-semibold text-slate-500"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  firestoreSyncStatus === 'synced'
+                    ? 'bg-emerald-500'
+                    : firestoreSyncStatus === 'syncing'
+                    ? 'bg-blue-500 animate-pulse'
+                    : firestoreSyncStatus === 'offline'
+                    ? 'bg-amber-500'
+                    : firestoreSyncStatus === 'error'
+                    ? 'bg-red-500'
+                    : 'bg-slate-300'
+                }`}
+              />
+              <span className="hidden sm:inline">
+                {firestoreSyncStatus === 'synced'
+                  ? 'Live'
+                  : firestoreSyncStatus === 'syncing'
+                  ? 'Syncing'
+                  : firestoreSyncStatus === 'offline'
+                  ? 'Offline'
+                  : firestoreSyncStatus === 'error'
+                  ? 'Sync issue'
+                  : 'Cloud'}
+              </span>
+              {(firestoreSyncStatus === 'error' || firestoreSyncStatus === 'offline') && (
+                <button
+                  type="button"
+                  onClick={() => void retryFirestoreSync()}
+                  className="ml-0.5 text-[10px] font-bold text-blue-700 hover:text-blue-900 underline underline-offset-2"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
             <NotificationBellMenu
               uidKey={uidKey}
               open={notifMenuOpen}
@@ -1056,6 +1107,27 @@ export const Layout = React.memo(function Layout({
 
       {/* Full-Width Page Viewport */}
       <main className="flex-1 px-3 sm:px-6 py-4 sm:py-6 max-w-[1600px] w-full mx-auto">
+        {firestoreSyncStatus === 'error' && (
+          <div
+            role="alert"
+            className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800"
+          >
+            <span className="inline-flex min-w-0 items-start gap-2">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="break-words">
+                Cloud sync issue: {firestoreSyncError || 'Some Firestore data is not synchronized yet.'}
+                {' '}Pending offline writes are retained and will retry.
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void retryFirestoreSync()}
+              className="shrink-0 rounded-lg bg-white px-3 py-1.5 font-bold text-red-800 ring-1 ring-red-200 hover:bg-red-100"
+            >
+              Retry sync
+            </button>
+          </div>
+        )}
         {children}
       </main>
 

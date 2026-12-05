@@ -130,9 +130,10 @@ export function UniversalBillScannerModal({
   } = useShop();
 
   const currency = shopProfile?.currency || 'Rs.';
-  const isLocalhostOrigin =
+  const needsHostedPairingOrigin =
     typeof window !== 'undefined' &&
-    /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(window.location.hostname);
+    (window.location.protocol !== 'https:' ||
+      /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(window.location.hostname));
 
   const [scanInput, setScanInput] = useState('');
   const [cameraOpen, setCameraOpen] = useState(false);
@@ -428,6 +429,27 @@ export function UniversalBillScannerModal({
     };
   }, [user]);
 
+  useEffect(() => {
+    if (!remoteSession?.claimExpiresAtMs) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void checkRemoteScannerSessionStatus(remoteSession.sessionId).then((status) => {
+        if (cancelled || status !== 'closed') return;
+        clearActivePcScannerSession(remoteSession.ownerId);
+        setRemoteSession((current) =>
+          current?.sessionId === remoteSession.sessionId ? null : current
+        );
+        setRemoteConnected(false);
+        setRemoteDeviceLabel('');
+        setRemoteError('Pairing QR expired or disconnected. Generate a fresh QR to pair a phone.');
+      });
+    }, Math.max(0, remoteSession.claimExpiresAtMs - Date.now() + 250));
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [remoteSession?.sessionId, remoteSession?.claimExpiresAtMs, remoteSession?.ownerId]);
+
   const startMobilePairingSession = useCallback(
     async (forceNew = false) => {
       if (remoteCreatingRef.current) return;
@@ -437,7 +459,19 @@ export function UniversalBillScannerModal({
       setRemoteError('');
       setRemoteCreating(true);
       try {
-        await auth.authStateReady();
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          const message = 'You are offline. Connect to the internet to generate a Mobile Pairing QR.';
+          setRemoteError(message);
+          notify('error', message);
+          return;
+        }
+
+        if (!user && !auth.currentUser) {
+          await Promise.race([
+            auth.authStateReady(),
+            new Promise<void>((resolve) => window.setTimeout(resolve, 5000)),
+          ]);
+        }
         const activeUser = user || auth.currentUser;
         if (!activeUser || !activeUser.emailVerified) {
           const message = 'Please sign in with a verified account to pair a mobile camera.';
@@ -583,13 +617,14 @@ export function UniversalBillScannerModal({
       showMobilePair &&
       !remoteSession &&
       !remoteCreating &&
+      !remoteError &&
       !authLoading &&
       user?.uid &&
       user.emailVerified
     ) {
       void startMobilePairingSessionRef.current(false);
     }
-  }, [open, showMobilePair, remoteSession, remoteCreating, authLoading, user]);
+  }, [open, showMobilePair, remoteSession, remoteCreating, remoteError, authLoading, user]);
 
   // Handle external USB bill scan routed from AppShell when scanner modal was not mounted yet
   const lastExternalScanSeqRef = useRef(0);
@@ -602,7 +637,24 @@ export function UniversalBillScannerModal({
   const handleCopyPairUrl = async () => {
     if (!remoteSession) return;
     try {
-      await navigator.clipboard.writeText(remoteSession.pairUrl);
+      try {
+        await navigator.clipboard.writeText(remoteSession.pairUrl);
+      } catch {
+        const input = document.createElement('textarea');
+        input.value = remoteSession.pairUrl;
+        input.setAttribute('readonly', '');
+        input.style.position = 'fixed';
+        input.style.opacity = '0';
+        document.body.appendChild(input);
+        let copied = false;
+        try {
+          input.select();
+          copied = document.execCommand('copy');
+        } finally {
+          input.remove();
+        }
+        if (!copied) throw new Error('Clipboard access is unavailable.');
+      }
       setCopiedPairUrl(true);
       notify('success', 'Mobile scanner pairing link copied.');
       setTimeout(() => setCopiedPairUrl(false), 2000);
@@ -1133,14 +1185,13 @@ export function UniversalBillScannerModal({
                       )}
                     </div>
 
-                    {isLocalhostOrigin && (
+                    {needsHostedPairingOrigin && (
                       <p
                         role="note"
                         className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900"
                       >
-                        This POS is open on localhost, which your phone cannot reach. Mobile camera
-                        pairing needs the app’s HTTPS website address; open that address on this PC
-                        before generating the pairing QR.
+                        This POS is open on a local or non-HTTPS address. The pairing QR and copied
+                        link use the hosted HTTPS app so your phone can open the scanner securely.
                       </p>
                     )}
 
@@ -1196,6 +1247,9 @@ export function UniversalBillScannerModal({
                             />
                             <p className="text-[10px] font-bold text-slate-500 mt-2 uppercase tracking-wider">
                               Scan Once With Phone Camera
+                            </p>
+                            <p className="text-[10px] text-slate-500 mt-1 text-center">
+                              Claim within 5 minutes. One phone only.
                             </p>
                           </>
                         )}

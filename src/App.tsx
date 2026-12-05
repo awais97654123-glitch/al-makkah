@@ -228,7 +228,13 @@ function AppShell() {
 
   // Zero-preloader boot: if warm session exists OR user is verified with profile, open POS immediately
   const canEnterWorkspace =
-    isHydratedSession || Boolean(user && user.emailVerified && shopProfile);
+    isHydratedSession ||
+    Boolean(
+      user &&
+        user.emailVerified &&
+        shopProfile &&
+        shopProfile.ownerId === user.uid
+    );
 
   // Auto-mount background scanner listener on PC boot whenever an all-day phone pairing session is active
   useEffect(() => {

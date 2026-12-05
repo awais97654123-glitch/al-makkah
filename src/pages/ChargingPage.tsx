@@ -82,6 +82,7 @@ export const ChargingPage = React.memo(function ChargingPage({
     createChargingTicket,
     markChargingReady,
     deliverChargingTicket,
+    undoChargingBatteryHandover,
     updateChargingPayment,
     deleteChargingTicket,
     setActiveReceipt,
@@ -115,6 +116,8 @@ export const ChargingPage = React.memo(function ChargingPage({
   const [batteryPaymentChoices, setBatteryPaymentChoices] = useState<Record<string, PaymentStatus>>(
     {}
   );
+  const [undoingHandoverBatteryId, setUndoingHandoverBatteryId] = useState<string | null>(null);
+  const undoHandoverLockRef = useRef(false);
 
   // Manual Charging Drop-off Entry Form
   const [dropDate, setDropDate] = useState(getTodayDateString());
@@ -198,6 +201,26 @@ export const ChargingPage = React.memo(function ChargingPage({
       setConfirmDeleteTicket(false);
     } finally {
       setDeletingTicket(false);
+    }
+  };
+
+  const handleUndoReceivedBattery = async (ticketId: string, batteryId: string) => {
+    if (undoHandoverLockRef.current) return;
+    if (
+      !window.confirm(
+        'Are you sure you want to mark this battery as Unreceived? Its previous handover status will be reversed.'
+      )
+    ) {
+      return;
+    }
+
+    undoHandoverLockRef.current = true;
+    setUndoingHandoverBatteryId(batteryId);
+    try {
+      await undoChargingBatteryHandover(ticketId, batteryId);
+    } finally {
+      undoHandoverLockRef.current = false;
+      setUndoingHandoverBatteryId(null);
     }
   };
 
@@ -1302,12 +1325,29 @@ export const ChargingPage = React.memo(function ChargingPage({
                               </p>
                             </div>
                             {battery.handoverStatus === 'received' ? (
-                              <span className="shrink-0 rounded-md bg-emerald-100 px-2.5 py-1 text-[11px] font-extrabold text-emerald-800">
-                                RECEIVED
-                                {battery.deliveredDate
-                                  ? ` · ${formatDateDisplay(battery.deliveredDate)}`
-                                  : ''}
-                              </span>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="shrink-0 rounded-md bg-emerald-100 px-2.5 py-1 text-[11px] font-extrabold text-emerald-800">
+                                  RECEIVED
+                                  {battery.deliveredDate
+                                    ? ` · ${formatDateDisplay(battery.deliveredDate)}`
+                                    : ''}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={undoingHandoverBatteryId !== null}
+                                  onClick={() =>
+                                    void handleUndoReceivedBattery(
+                                      selectedTicket.id,
+                                      battery.id
+                                    )
+                                  }
+                                  className="inline-flex h-9 items-center rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-bold text-amber-900 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60"
+                                >
+                                  {undoingHandoverBatteryId === battery.id
+                                    ? 'Updating…'
+                                    : 'Undo Received'}
+                                </button>
+                              </div>
                             ) : (
                               <div className="flex flex-wrap items-center gap-2">
                                 <select

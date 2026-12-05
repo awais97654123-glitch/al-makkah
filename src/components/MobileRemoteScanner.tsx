@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import {
   clearPhonePairParams,
+  claimRemoteScannerSession,
+  getOrCreatePhoneScannerDeviceId,
   playScannerBeep,
   pushRemoteScanEvent,
   savePhonePairParams,
@@ -75,6 +77,9 @@ export function MobileRemoteScanner({ params, onExit }: MobileRemoteScannerProps
   const [recentScans, setRecentScans] = useState<SentScanItem[]>([]);
   const [manualCode, setManualCode] = useState('');
   const [manualSending, setManualSending] = useState(false);
+  const [pairClaimed, setPairClaimed] = useState(false);
+  const [claimDeviceId] = useState(() => getOrCreatePhoneScannerDeviceId(params.sessionId));
+  const claimedRef = useRef(false);
 
   zoomLevelRef.current = zoomLevel;
   appliedHardwareZoomRef.current = appliedHardwareZoom;
@@ -90,19 +95,35 @@ export function MobileRemoteScanner({ params, onExit }: MobileRemoteScannerProps
       if (!silent) {
         setConnectionState((prev) => (prev === 'connected' ? 'connected' : 'connecting'));
       }
-      const res = await pushRemoteScanEvent(params, 'connect', '');
+      if (!claimedRef.current) {
+        const claim = await claimRemoteScannerSession(params, claimDeviceId);
+        if (!claim.ok) {
+          if (claim.reason === 'session_closed') {
+            setConnectionState('expired');
+          } else {
+            setConnectionState('reconnecting');
+          }
+          setSendError(claim.message);
+          return;
+        }
+        claimedRef.current = true;
+        setPairClaimed(true);
+      }
+      const res = await pushRemoteScanEvent(params, 'connect', '', claimDeviceId);
       if (res.ok) {
         setConnectionState('connected');
         setSendError('');
       } else if (res.reason === 'session_closed') {
         setConnectionState('expired');
+        claimedRef.current = false;
+        setPairClaimed(false);
         setSendError(res.message);
       } else {
         setConnectionState('reconnecting');
         setSendError(res.message);
       }
     },
-    [params]
+    [params, claimDeviceId]
   );
 
   // 1. Announce phone connection to PC immediately on mount
@@ -282,7 +303,7 @@ export function MobileRemoteScanner({ params, onExit }: MobileRemoteScannerProps
       }
 
       try {
-        const res = await pushRemoteScanEvent(params, 'scan', cleaned);
+        const res = await pushRemoteScanEvent(params, 'scan', cleaned, claimDeviceId);
         if (res.ok) {
           setConnectionState('connected');
           setLastSentBanner(`Opened ${shortLabel} on PC!`);
@@ -299,6 +320,8 @@ export function MobileRemoteScanner({ params, onExit }: MobileRemoteScannerProps
           }, 2400);
         } else if (res.reason === 'session_closed') {
           setConnectionState('expired');
+          claimedRef.current = false;
+          setPairClaimed(false);
           setSendError(res.message);
         } else {
           // Transient internet blip — keep pairing intact and let user rescan immediately!
@@ -310,11 +333,12 @@ export function MobileRemoteScanner({ params, onExit }: MobileRemoteScannerProps
         sendingRef.current = false;
       }
     },
-    [params]
+    [params, claimDeviceId]
   );
 
   // 5. High-Speed Long-Range Camera QR Engine (Full HD + Continuous AF + Zoom + Dual-Pass ROI & Full Frame)
   useEffect(() => {
+    if (!pairClaimed) return;
     let cancelled = false;
     setCameraReady(false);
     setCameraError('');
@@ -476,7 +500,7 @@ export function MobileRemoteScanner({ params, onExit }: MobileRemoteScannerProps
       cancelled = true;
       stopStream();
     };
-  }, [facingMode, cameraRestartKey, sendCodeToPc]);
+  }, [pairClaimed, facingMode, cameraRestartKey, sendCodeToPc]);
 
   const handleToggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks()[0];

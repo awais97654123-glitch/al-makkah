@@ -26,8 +26,11 @@ import {
   where,
   serverTimestamp,
   writeBatch,
+  runTransaction,
+  increment,
   Timestamp,
 } from 'firebase/firestore';
+import type { SnapshotMetadata } from 'firebase/firestore';
 import {
   auth,
   db,
@@ -141,6 +144,8 @@ interface ToastMessage {
   message: string;
 }
 
+type FirestoreSyncStatus = 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
+
 interface WarmCacheSnapshot {
   uid: string;
   shopProfile: ShopProfile;
@@ -234,6 +239,9 @@ interface ShopContextValue {
   authLoading: boolean;
   profileLoading: boolean;
   dataLoading: boolean;
+  firestoreSyncStatus: FirestoreSyncStatus;
+  firestoreSyncError: string | null;
+  retryFirestoreSync: () => Promise<void>;
   shopProfile: ShopProfile | null;
   inventory: InventoryItem[];
   sales: BatterySale[];
@@ -394,6 +402,7 @@ interface ShopContextValue {
     batteryId?: string,
     batteryPaymentStatus?: PaymentStatus
   ) => Promise<void>;
+  undoChargingBatteryHandover: (id: string, batteryId: string) => Promise<void>;
   updateChargingPayment: (
     id: string,
     paymentStatus: PaymentStatus,
@@ -565,7 +574,7 @@ interface ShopContextValue {
     backup: ShopBackupFile,
     scope?: Partial<RestoreScopeSelection>
   ) => Promise<{ restoredCount: number; skippedCount: number; profileRestored?: boolean }>;
-  clearLocalCacheAndResync: () => void;
+  clearLocalCacheAndResync: () => Promise<void>;
   // Automated & Manual Firestore Backups
   autoBackupConfig: AutoBackupConfig;
   vaultBackups: VaultBackupSummary[];
@@ -616,6 +625,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const [authLoading, setAuthLoading] = useState(true);
   const [profileLoading, setProfileLoading] = useState(false);
   const [dataLoading, setDataLoading] = useState(false);
+  const [firestoreSyncStatus, setFirestoreSyncStatus] = useState<FirestoreSyncStatus>('idle');
+  const [firestoreSyncError, setFirestoreSyncError] = useState<string | null>(null);
 
   // Instant frame-0 hydration from previous verified session cache (cleared strictly on sign-out / UID switch)
   const [shopProfile, setShopProfile] = useState<ShopProfile | null>(
@@ -683,12 +694,119 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const localFolderSyncInFlightRef = React.useRef(false);
   const localFolderWorkerRef = React.useRef<LocalFolderSyncWorker | null>(null);
   const lastLocalFolderSyncedSignatureRef = React.useRef<string>('');
+  const observedAuthUidRef = React.useRef<string | null>(initialWarm?.uid ?? null);
+  const syncGenerationRef = React.useRef(0);
+  const syncMetadataRef = React.useRef(
+    new Map<string, { fromCache: boolean; hasPendingWrites: boolean }>()
+  );
+  const syncErrorsRef = React.useRef(new Map<string, string>());
+
+  const clearAccountScopedState = useCallback(() => {
+    syncGenerationRef.current += 1;
+    localFolderWorkerRef.current?.stop();
+    localFolderWorkerRef.current = null;
+    localDirHandleRef.current = null;
+    pendingScannedRef.current = [];
+    syncMetadataRef.current.clear();
+    syncErrorsRef.current.clear();
+    writeWarmCache(null);
+    setLocalFolderConnected(false);
+    setLocalFolderNeedsPermission(false);
+    setLocalFolderSyncing(false);
+    setLocalFolderFiles([]);
+    setLocalFolderConfig({ ...DEFAULT_LOCAL_FOLDER_CONFIG });
+    setAutoBackupConfig({ ...DEFAULT_AUTO_BACKUP_CONFIG });
+    setVaultBackups([]);
+    setBackupRunning(false);
+    setShopProfile(null);
+    setInventory([]);
+    setSales([]);
+    setChargingTickets([]);
+    setReturns([]);
+    setTehzabSales([]);
+    setTerminalSales([]);
+    setExpenses([]);
+    setWarrantyClaims([]);
+    setBarcodeItems([]);
+    setCombinedBills([]);
+    setActivityLogs([]);
+    setPendingScannedBarcodes([]);
+    setActiveReceiptState(null);
+    setAutoPrintReceipt(false);
+    setReceiptInitialTab('preview');
+    setToasts([]);
+    setFirestoreSyncStatus('idle');
+    setFirestoreSyncError(null);
+  }, []);
+
+  const reportSyncSnapshot = useCallback(
+    (key: string, metadata: SnapshotMetadata, generation: number) => {
+      if (generation !== syncGenerationRef.current) return;
+      syncMetadataRef.current.set(key, {
+        fromCache: metadata.fromCache,
+        hasPendingWrites: metadata.hasPendingWrites,
+      });
+      syncErrorsRef.current.delete(key);
+      if (!metadata.fromCache) syncErrorsRef.current.delete('manual-retry');
+      const errors = Array.from(syncErrorsRef.current.values());
+      setFirestoreSyncError(errors.length > 0 ? errors.join(' · ') : null);
+      if (errors.length > 0) {
+        setFirestoreSyncStatus('error');
+      } else if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setFirestoreSyncStatus('offline');
+      } else {
+        const snapshots = Array.from(syncMetadataRef.current.values());
+        setFirestoreSyncStatus(
+          snapshots.length < 12 ||
+            snapshots.some((item) => item.fromCache || item.hasPendingWrites)
+            ? 'syncing'
+            : 'synced'
+        );
+      }
+    },
+    []
+  );
+
+  const reportSyncError = useCallback((key: string, error: unknown, generation: number) => {
+    if (generation !== syncGenerationRef.current) return;
+    syncErrorsRef.current.set(
+      key,
+      error instanceof Error ? error.message : String(error || 'Firestore sync failed.')
+    );
+    setFirestoreSyncError(Array.from(syncErrorsRef.current.values()).join(' · '));
+    setFirestoreSyncStatus('error');
+  }, []);
+
+  const retryFirestoreSync = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setFirestoreSyncStatus('offline');
+      setFirestoreSyncError('This device is offline. Pending writes will retry when internet returns.');
+      return;
+    }
+    setFirestoreSyncStatus('syncing');
+    try {
+      await reconnectFirestoreNetwork();
+      await flushPendingFirestoreWrites(5000);
+      syncErrorsRef.current.delete('manual-retry');
+      const errors = Array.from(syncErrorsRef.current.values());
+      setFirestoreSyncError(errors.length > 0 ? errors.join(' · ') : null);
+      setFirestoreSyncStatus(errors.length > 0 ? 'error' : 'syncing');
+    } catch (error) {
+      reportSyncError('manual-retry', error, syncGenerationRef.current);
+    }
+  }, [reportSyncError]);
 
   if (fatalError) {
     throw fatalError;
   }
 
-  const isHydratedSession = Boolean(initialWarm && authLoading && shopProfile);
+  const isHydratedSession = Boolean(
+    initialWarm &&
+      authLoading &&
+      shopProfile?.ownerId === initialWarm.uid &&
+      auth.currentUser?.uid === initialWarm.uid &&
+      auth.currentUser.emailVerified
+  );
 
   const captureFirestoreError = useCallback(
     (error: unknown, operationType: OperationType, path: string | null) => {
@@ -787,6 +905,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       const now = Date.now();
       if (!forceTokenRefresh && now - lastReconnectTs < 4000) return;
       lastReconnectTs = now;
+      if (auth.currentUser) setFirestoreSyncStatus('syncing');
 
       void reconnectFirestoreNetwork()
         .then(() => flushPendingFirestoreWrites(5000))
@@ -801,6 +920,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
+    const handleOffline = () => setFirestoreSyncStatus('offline');
     const handleOnlineRecovery = () => handleSyncResume(true);
     const handleVisibilityRecovery = () => {
       if (document.visibilityState === 'visible') {
@@ -814,22 +934,23 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     };
 
     window.addEventListener('online', handleOnlineRecovery);
+    window.addEventListener('offline', handleOffline);
     document.addEventListener('visibilitychange', handleVisibilityRecovery);
     window.addEventListener('pageshow', handlePageShow);
     return () => {
       window.removeEventListener('online', handleOnlineRecovery);
+      window.removeEventListener('offline', handleOffline);
       document.removeEventListener('visibilitychange', handleVisibilityRecovery);
       window.removeEventListener('pageshow', handlePageShow);
     };
   }, []);
 
   const resolveActiveUser = useCallback(async (): Promise<User> => {
-    if (user) return user;
     if (auth.currentUser) return auth.currentUser;
     await auth.authStateReady();
     if (auth.currentUser) return auth.currentUser;
     throw new Error('Not authenticated');
-  }, [user]);
+  }, []);
 
   const setActiveReceipt = useCallback(
     (
@@ -921,54 +1042,19 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   // 1. Auth state observer
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
+      const nextUid = firebaseUser?.uid ?? null;
+      if (observedAuthUidRef.current !== nextUid) {
+        observedAuthUidRef.current = nextUid;
+        clearAccountScopedState();
+      }
       setUser(firebaseUser);
       setAuthLoading(false);
-      if (!firebaseUser) {
-        localDirHandleRef.current = null;
-        setLocalFolderConnected(false);
-        setLocalFolderNeedsPermission(false);
-        setLocalFolderFiles([]);
-        setLocalFolderConfig({ ...DEFAULT_LOCAL_FOLDER_CONFIG });
-        writeWarmCache(null);
-        setShopProfile(null);
-        setInventory([]);
-        setSales([]);
-        setChargingTickets([]);
-        setReturns([]);
-        setTehzabSales([]);
-        setTerminalSales([]);
-        setExpenses([]);
-        setWarrantyClaims([]);
-        setBarcodeItems([]);
-        setCombinedBills([]);
-        setActivityLogs([]);
-      } else {
+      if (firebaseUser) {
         setLocalFolderConfig(getLocalFolderBackupConfig(firebaseUser.uid));
-        // Strict tenant guard: if cached UID does not match signed-in UID, wipe immediately
-        const cached = readWarmCache();
-        if (cached && cached.uid !== firebaseUser.uid) {
-          localDirHandleRef.current = null;
-          setLocalFolderConnected(false);
-          setLocalFolderNeedsPermission(false);
-          setLocalFolderFiles([]);
-          writeWarmCache(null);
-          setShopProfile(null);
-          setInventory([]);
-          setSales([]);
-          setChargingTickets([]);
-          setReturns([]);
-          setTehzabSales([]);
-          setTerminalSales([]);
-          setExpenses([]);
-          setWarrantyClaims([]);
-          setBarcodeItems([]);
-          setCombinedBills([]);
-          setActivityLogs([]);
-        }
       }
     });
     return () => unsub();
-  }, []);
+  }, [clearAccountScopedState]);
 
   // 2. Load shop profile when user is authenticated & verified (non-blocking if already warm)
   useEffect(() => {
@@ -1100,11 +1186,19 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!user || !user.emailVerified || !shopProfile || shopProfile.ownerId !== user.uid) {
       setDataLoading(false);
+      setFirestoreSyncStatus('idle');
       return;
     }
 
     setDataLoading(false);
     const uid = user.uid;
+    const generation = ++syncGenerationRef.current;
+    syncMetadataRef.current.clear();
+    syncErrorsRef.current.clear();
+    setFirestoreSyncError(null);
+    setFirestoreSyncStatus(
+      typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'syncing'
+    );
 
     const invPath = `shops/${uid}/inventory`;
     const salesPath = `shops/${uid}/sales`;
@@ -1120,77 +1214,109 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
     const unsubProfile = onSnapshot(
       doc(db, 'shops', uid),
+      { includeMetadataChanges: true },
       (snap) => {
+        reportSyncSnapshot('profile', snap.metadata, generation);
         if (snap.exists()) {
           setShopProfile(snap.data() as ShopProfile);
         }
       },
-      (error) => captureFirestoreError(error, OperationType.GET, `shops/${uid}`)
+      (error) => {
+        reportSyncError('profile', error, generation);
+        captureFirestoreError(error, OperationType.GET, `shops/${uid}`);
+      }
     );
 
     const unsubInv = onSnapshot(
       query(collection(db, invPath), where('ownerId', '==', uid)),
+      { includeMetadataChanges: true },
       (snapshot) => {
+        reportSyncSnapshot('inventory', snapshot.metadata, generation);
         const items = snapshot.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<InventoryItem, 'id'>),
         }));
         setInventory(sortByCreatedAtDesc(items));
       },
-      (error) => captureFirestoreError(error, OperationType.LIST, invPath)
+      (error) => {
+        reportSyncError('inventory', error, generation);
+        captureFirestoreError(error, OperationType.LIST, invPath);
+      }
     );
 
     const unsubSales = onSnapshot(
       query(collection(db, salesPath), where('ownerId', '==', uid)),
+      { includeMetadataChanges: true },
       (snapshot) => {
+        reportSyncSnapshot('sales', snapshot.metadata, generation);
         const items = snapshot.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<BatterySale, 'id'>),
         }));
         setSales(sortByCreatedAtDesc(items));
       },
-      (error) => captureFirestoreError(error, OperationType.LIST, salesPath)
+      (error) => {
+        reportSyncError('sales', error, generation);
+        captureFirestoreError(error, OperationType.LIST, salesPath);
+      }
     );
 
     const unsubChg = onSnapshot(
       query(collection(db, chgPath), where('ownerId', '==', uid)),
+      { includeMetadataChanges: true },
       (snapshot) => {
+        reportSyncSnapshot('charging', snapshot.metadata, generation);
         const items = snapshot.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<ChargingTicket, 'id'>),
         }));
         setChargingTickets(sortByCreatedAtDesc(items));
       },
-      (error) => captureFirestoreError(error, OperationType.LIST, chgPath)
+      (error) => {
+        reportSyncError('charging', error, generation);
+        captureFirestoreError(error, OperationType.LIST, chgPath);
+      }
     );
 
     const unsubRet = onSnapshot(
       query(collection(db, retPath), where('ownerId', '==', uid)),
+      { includeMetadataChanges: true },
       (snapshot) => {
+        reportSyncSnapshot('returns', snapshot.metadata, generation);
         const items = snapshot.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<BatteryReturn, 'id'>),
         }));
         setReturns(sortByCreatedAtDesc(items));
       },
-      (error) => captureFirestoreError(error, OperationType.LIST, retPath)
+      (error) => {
+        reportSyncError('returns', error, generation);
+        captureFirestoreError(error, OperationType.LIST, retPath);
+      }
     );
 
     const unsubTzb = onSnapshot(
       query(collection(db, tzbPath), where('ownerId', '==', uid)),
+      { includeMetadataChanges: true },
       (snapshot) => {
+        reportSyncSnapshot('tehzab', snapshot.metadata, generation);
         const items = snapshot.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<TehzabSale, 'id'>),
         }));
         setTehzabSales(sortByCreatedAtDesc(items));
       },
-      (error) => captureFirestoreError(error, OperationType.LIST, tzbPath)
+      (error) => {
+        reportSyncError('tehzab', error, generation);
+        captureFirestoreError(error, OperationType.LIST, tzbPath);
+      }
     );
 
     const unsubTerm = onSnapshot(
       query(collection(db, termPath), where('ownerId', '==', uid)),
+      { includeMetadataChanges: true },
       (snapshot) => {
+        reportSyncSnapshot('terminal', snapshot.metadata, generation);
         const items = snapshot.docs.map((d) => {
           const data = d.data() as Partial<TerminalSale>;
           const quantity = Math.max(1, Math.round(Number(data.quantity) || 1));
@@ -1211,55 +1337,78 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         });
         setTerminalSales(sortByCreatedAtDesc(items));
       },
-      (error) => captureFirestoreError(error, OperationType.LIST, termPath)
+      (error) => {
+        reportSyncError('terminal', error, generation);
+        captureFirestoreError(error, OperationType.LIST, termPath);
+      }
     );
 
     const unsubExp = onSnapshot(
       query(collection(db, expPath), where('ownerId', '==', uid)),
+      { includeMetadataChanges: true },
       (snapshot) => {
+        reportSyncSnapshot('expenses', snapshot.metadata, generation);
         const items = snapshot.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<ShopExpense, 'id'>),
         }));
         setExpenses(sortByCreatedAtDesc(items));
       },
-      (error) => captureFirestoreError(error, OperationType.LIST, expPath)
+      (error) => {
+        reportSyncError('expenses', error, generation);
+        captureFirestoreError(error, OperationType.LIST, expPath);
+      }
     );
 
     const unsubClaims = onSnapshot(
       query(collection(db, claimsPath), where('ownerId', '==', uid)),
+      { includeMetadataChanges: true },
       (snapshot) => {
+        reportSyncSnapshot('claims', snapshot.metadata, generation);
         const items = snapshot.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<WarrantyClaim, 'id'>),
         }));
         setWarrantyClaims(sortByCreatedAtDesc(items));
       },
-      (error) => captureFirestoreError(error, OperationType.LIST, claimsPath)
+      (error) => {
+        reportSyncError('claims', error, generation);
+        captureFirestoreError(error, OperationType.LIST, claimsPath);
+      }
     );
 
     const unsubBarcodes = onSnapshot(
       query(collection(db, barcodesPath), where('ownerId', '==', uid)),
+      { includeMetadataChanges: true },
       (snapshot) => {
+        reportSyncSnapshot('barcodes', snapshot.metadata, generation);
         const items = snapshot.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<ShopBarcodeItem, 'id'>),
         }));
         setBarcodeItems(sortByCreatedAtDesc(items));
       },
-      (error) => captureFirestoreError(error, OperationType.LIST, barcodesPath)
+      (error) => {
+        reportSyncError('barcodes', error, generation);
+        captureFirestoreError(error, OperationType.LIST, barcodesPath);
+      }
     );
 
     const unsubCombined = onSnapshot(
       query(collection(db, combinedPath), where('ownerId', '==', uid)),
+      { includeMetadataChanges: true },
       (snapshot) => {
+        reportSyncSnapshot('combinedBills', snapshot.metadata, generation);
         const items = snapshot.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<CombinedBill, 'id'>),
         }));
         setCombinedBills(sortByCreatedAtDesc(items));
       },
-      (error) => captureFirestoreError(error, OperationType.LIST, combinedPath)
+      (error) => {
+        reportSyncError('combinedBills', error, generation);
+        captureFirestoreError(error, OperationType.LIST, combinedPath);
+      }
     );
 
     // Defer non-critical audit log subscription slightly so core POS collections hydrate first
@@ -1267,18 +1416,29 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const logsTimer = window.setTimeout(() => {
       unsubLogs = onSnapshot(
         query(collection(db, logsPath), where('ownerId', '==', uid)),
+        { includeMetadataChanges: true },
         (snapshot) => {
+          reportSyncSnapshot('activityLogs', snapshot.metadata, generation);
           const items = snapshot.docs.map((d) => ({
             id: d.id,
             ...(d.data() as Omit<ShopActivityLog, 'id'>),
           }));
           setActivityLogs(sortByCreatedAtDesc(items).slice(0, 150));
         },
-        (error) => captureFirestoreError(error, OperationType.LIST, logsPath)
+        (error) => {
+          reportSyncError('activityLogs', error, generation);
+          captureFirestoreError(error, OperationType.LIST, logsPath);
+        }
       );
     }, 350);
 
     return () => {
+      if (generation === syncGenerationRef.current) {
+        syncGenerationRef.current += 1;
+        syncMetadataRef.current.clear();
+        syncErrorsRef.current.clear();
+        setFirestoreSyncStatus('idle');
+      }
       window.clearTimeout(logsTimer);
       unsubProfile();
       unsubInv();
@@ -1293,7 +1453,14 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       unsubCombined();
       unsubLogs?.();
     };
-  }, [user, shopProfile?.ownerId, authRefreshTick, captureFirestoreError]);
+  }, [
+    user,
+    shopProfile?.ownerId,
+    authRefreshTick,
+    captureFirestoreError,
+    reportSyncError,
+    reportSyncSnapshot,
+  ]);
 
   // =========================================================================
   // Tamper-Proof Activity Notification Logger (Append-Only — Non-Deletable)
@@ -1301,7 +1468,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
   const logActivity: ShopContextValue['logActivity'] = useCallback(
     async (entry) => {
-      const activeUser = user || auth.currentUser;
+      const activeUser = auth.currentUser;
       if (!activeUser || !activeUser.emailVerified) return;
 
       const cleanAction = entry.action.replace(/[^a-z_]/g, '').slice(0, FIELD_LIMITS.logAction) || 'bill_search';
@@ -1321,12 +1488,17 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       lastLogDedupRef.current = { key: dedupKey, ts: nowMs };
 
       const id = generateDocId('log');
+      const activeProfile =
+        shopProfile?.ownerId === activeUser.uid ? shopProfile : null;
       const actorName =
         sanitizeText(
-          shopProfile?.username || activeUser.displayName || 'Shop Owner',
+          activeProfile?.username || activeUser.displayName || 'Shop Owner',
           FIELD_LIMITS.actorName
         ) || 'Shop Owner';
-      const actorEmail = sanitizeText(activeUser.email || shopProfile?.email || '', FIELD_LIMITS.email);
+      const actorEmail = sanitizeText(
+        activeUser.email || activeProfile?.email || '',
+        FIELD_LIMITS.email
+      );
 
       const payload = {
         ownerId: activeUser.uid,
@@ -1362,7 +1534,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         );
       }
     },
-    [user, shopProfile?.username, shopProfile?.email]
+    [shopProfile]
   );
 
   // =========================================================================
@@ -1444,14 +1616,31 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = async () => {
-    localDirHandleRef.current = null;
-    setLocalFolderConnected(false);
-    setLocalFolderNeedsPermission(false);
-    setLocalFolderFiles([]);
+    const activeUser = auth.currentUser;
+    try {
+      await flushPendingFirestoreWrites(10000);
+    } catch (error) {
+      notify(
+        'error',
+        `Sign out paused to protect unsynced data. Reconnect and retry: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+      return;
+    }
     writeWarmCache(null);
-    await signOut(auth);
-    setShopProfile(null);
-    setActiveReceipt(null);
+    clearAccountScopedState();
+    setUser(null);
+    try {
+      await signOut(auth);
+    } catch (error) {
+      if (activeUser) setUser(activeUser);
+      notify(
+        'error',
+        error instanceof Error ? `Could not sign out: ${error.message}` : 'Could not sign out.'
+      );
+      throw error;
+    }
   };
 
   // =========================================================================
@@ -1762,7 +1951,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     batch.set(doc(db, `shops/${activeUser.uid}/sales`, id), payload);
     if (matchedInv && remainingStock !== null) {
       batch.update(doc(db, `shops/${activeUser.uid}/inventory`, invId), {
-        quantity: remainingStock,
+        quantity: increment(-quantity),
         updatedAt: serverTimestamp(),
       });
     }
@@ -1871,15 +2060,70 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       refNo: existingSale?.receiptNo || '',
     });
 
-    const batch = writeBatch(db);
-    batch.update(doc(db, `shops/${activeUser.uid}/sales`, cleanId), updates);
-    if (matchedInv && updatedStock !== null) {
-      batch.update(doc(db, `shops/${activeUser.uid}/inventory`, matchedInv.id), {
-        quantity: updatedStock,
-        updatedAt: serverTimestamp(),
+    const saleRef = doc(db, `shops/${activeUser.uid}/sales`, cleanId);
+    const queueOfflineUpdate = () => {
+      const batch = writeBatch(db);
+      batch.update(saleRef, updates);
+      if (matchedInv && updatedStock !== null) {
+        batch.update(doc(db, `shops/${activeUser.uid}/inventory`, matchedInv.id), {
+          quantity: increment((existingSale?.quantity ?? quantity) - quantity),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      batch.commit().catch((error) => {
+        captureFirestoreError(error, OperationType.UPDATE, path);
       });
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      queueOfflineUpdate();
+      return;
     }
-    batch.commit().catch((error) => {
+
+    void runTransaction(db, async (transaction) => {
+      const saleSnapshot = await transaction.get(saleRef);
+      if (!saleSnapshot.exists()) {
+        throw new Error('This battery sale no longer exists in Firestore.');
+      }
+
+      const currentSale = saleSnapshot.data() as BatterySale;
+      if (currentSale.warrantyStatus === 'claimed' || currentSale.warrantyStatus === 'voided') {
+        throw new Error('This bill is locked as WARRANTY OUT and cannot be edited.');
+      }
+      const currentInventoryId = sanitizeId(currentSale.inventoryItemId || '');
+      if (currentInventoryId && currentSale.quantity !== quantity) {
+        const inventoryRef = doc(db, `shops/${activeUser.uid}/inventory`, currentInventoryId);
+        const inventorySnapshot = await transaction.get(inventoryRef);
+        if (!inventorySnapshot.exists()) {
+          throw new Error('The inventory item linked to this bill no longer exists.');
+        }
+
+        const currentStock = Number(inventorySnapshot.data().quantity);
+        const nextStock = currentStock + currentSale.quantity - quantity;
+        if (!Number.isFinite(currentStock) || nextStock < 0 || nextStock > 1000000) {
+          throw new Error('Stock changed on another device. Refresh inventory and retry this edit.');
+        }
+        transaction.update(inventoryRef, {
+          quantity: nextStock,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      transaction.update(saleRef, updates);
+    }).catch((error) => {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code || '').toLowerCase()
+          : '';
+      const message = error instanceof Error ? error.message.toLowerCase() : '';
+      if (
+        code.includes('unavailable') ||
+        code.includes('deadline-exceeded') ||
+        message.includes('client is offline') ||
+        message.includes('could not reach cloud firestore')
+      ) {
+        queueOfflineUpdate();
+        return;
+      }
       captureFirestoreError(error, OperationType.UPDATE, path);
     });
   };
@@ -2259,6 +2503,138 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     });
   };
 
+  const undoChargingBatteryHandover: ShopContextValue['undoChargingBatteryHandover'] = async (
+    id,
+    batteryId
+  ) => {
+    let path: string | null = null;
+    try {
+      const activeUser = await resolveActiveUser();
+      const cleanId = sanitizeId(id);
+      const cleanBatteryId = sanitizeId(batteryId);
+      if (!cleanId || !cleanBatteryId) {
+        notify('error', 'Charging bill or battery ID is invalid.');
+        return;
+      }
+
+      path = `shops/${activeUser.uid}/charging/${cleanId}`;
+      const ticketRef = doc(db, path);
+      const activityRef = doc(
+        db,
+        `shops/${activeUser.uid}/activityLogs`,
+        generateDocId('log')
+      );
+      const activeProfile =
+        shopProfile?.ownerId === activeUser.uid ? shopProfile : null;
+      const actorName =
+        sanitizeText(
+          activeProfile?.username || activeUser.displayName || 'Shop Owner',
+          FIELD_LIMITS.actorName
+        ) || 'Shop Owner';
+      const actorEmail = sanitizeText(
+        activeUser.email || activeProfile?.email || '',
+        FIELD_LIMITS.email
+      );
+
+      const result = await runTransaction(db, async (transaction) => {
+        const snapshot = await transaction.get(ticketRef);
+        if (!snapshot.exists()) {
+          throw new Error('Charging bill was not found. Refresh the history and try again.');
+        }
+
+        const currentTicket = {
+          ...snapshot.data(),
+          id: cleanId,
+        } as ChargingTicket;
+        const resolvedBatteries = resolveChargingBatteries(currentTicket);
+        const selectedBattery = resolvedBatteries.find(
+          (battery) => battery.id === cleanBatteryId
+        );
+        if (!selectedBattery) {
+          throw new Error('Battery row was not found on this bill.');
+        }
+        if (selectedBattery.handoverStatus !== 'received') {
+          return null;
+        }
+
+        const nextBatteryStates = Object.fromEntries(
+          resolvedBatteries.map((battery) => [
+            battery.id,
+            {
+              handoverStatus:
+                battery.id === cleanBatteryId ? ('pending' as const) : battery.handoverStatus,
+              paymentStatus: battery.paymentStatus,
+              deliveredDate:
+                battery.id === cleanBatteryId ? '' : battery.deliveredDate,
+            },
+          ])
+        );
+        const wasDelivered = currentTicket.status === 'delivered';
+        const nextStatus = wasDelivered ? 'ready' : currentTicket.status;
+        const nextDeliveredDate = wasDelivered ? '' : currentTicket.deliveredDate;
+
+        transaction.update(ticketRef, {
+          batteryStates: nextBatteryStates,
+          ...(wasDelivered
+            ? {
+                status: 'ready',
+                deliveredDate: '',
+              }
+            : {}),
+          updatedAt: serverTimestamp(),
+        });
+        transaction.set(activityRef, {
+          ownerId: activeUser.uid,
+          category: 'charging',
+          action: 'charging_handover_undo',
+          title: 'Charging Battery Marked Unreceived',
+          detail: sanitizeText(
+            `${currentTicket.customerName} · ${selectedBattery.batteryName} · Received -> Pending; payment and fee unchanged.`,
+            FIELD_LIMITS.logDetail
+          ),
+          refNo: currentTicket.receiptNo,
+          actorName,
+          actorEmail,
+          createdAt: serverTimestamp(),
+        });
+
+        return {
+          batteryName: selectedBattery.batteryName,
+          ticket: {
+            ...currentTicket,
+            batteryStates: nextBatteryStates,
+            status: nextStatus,
+            deliveredDate: nextDeliveredDate,
+            updatedAt: Timestamp.now(),
+          } satisfies ChargingTicket,
+        };
+      });
+
+      if (!result) {
+        notify('info', 'This battery is already unreceived. No changes were made.');
+        return;
+      }
+
+      setChargingTickets((previous) =>
+        previous.map((ticket) =>
+          ticket.id === cleanId ? result.ticket : ticket
+        )
+      );
+      notify(
+        'success',
+        `${result.batteryName} marked unreceived. Payment and fee were not changed.`
+      );
+    } catch (error) {
+      captureFirestoreError(error, OperationType.UPDATE, path);
+      notify(
+        'error',
+        error instanceof Error
+          ? error.message
+          : 'Could not undo the battery handover. Please retry.'
+      );
+    }
+  };
+
   const updateChargingPayment: ShopContextValue['updateChargingPayment'] = async (
     id,
     paymentStatus,
@@ -2432,7 +2808,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     batch.set(doc(db, `shops/${activeUser.uid}/returns`, id), payload);
     if (matchedInv && newQty !== null) {
       batch.update(doc(db, `shops/${activeUser.uid}/inventory`, invId), {
-        quantity: newQty,
+        quantity: increment(quantity),
         updatedAt: serverTimestamp(),
       });
     }
@@ -3560,7 +3936,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       if (targetInv) {
         const nextQty = Math.max(0, targetInv.quantity - deductQty);
         batch.update(doc(db, `shops/${uid}/inventory`, invId), {
-          quantity: nextQty,
+          quantity: increment(-deductQty),
           updatedAt: serverTimestamp(),
         });
       }
@@ -4474,15 +4850,37 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const clearLocalCacheAndResync = useCallback(() => {
+  const clearLocalCacheAndResync = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      notify('error', 'Cache was not cleared because this device is offline. Reconnect and retry.');
+      return;
+    }
+
+    try {
+      await flushPendingFirestoreWrites(10000);
+    } catch (error) {
+      notify(
+        'error',
+        `Cache was not cleared because Firestore writes are still pending: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+      return;
+    }
+
     clearAllWarmCaches();
     notify('info', 'Clearing local cache & IndexedDB... resyncing fresh data from cloud.');
-    void purgeFirestoreLocalCache().finally(() => {
-      window.setTimeout(() => {
-        window.location.reload();
-      }, 250);
-    });
-  }, [notify]);
+    try {
+      await purgeFirestoreLocalCache();
+    } catch (error) {
+      captureFirestoreError(error, OperationType.WRITE, null);
+      notify('error', 'Cache cleanup failed. Reload the page to reconnect to Firestore.');
+      return;
+    }
+    window.setTimeout(() => {
+      window.location.reload();
+    }, 250);
+  }, [notify, captureFirestoreError]);
 
   // =========================================================================
   // Automated & Manual Firestore Backup Engine (Per-UID Vault + JSON Export)
@@ -4499,9 +4897,13 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       setBackupRunning(true);
 
       try {
+        if (auth.currentUser?.uid !== uid || observedAuthUidRef.current !== uid) return null;
         const currentCfg = getAutoBackupConfig(uid);
-        const backup = await fetchFreshFirestoreShopBackup(uid, shopProfileRef.current);
+        const activeProfile =
+          shopProfileRef.current?.ownerId === uid ? shopProfileRef.current : null;
+        const backup = await fetchFreshFirestoreShopBackup(uid, activeProfile);
         await saveBackupToVault(uid, trigger, backup, currentCfg.maxSnapshots);
+        if (auth.currentUser?.uid !== uid || observedAuthUidRef.current !== uid) return null;
 
         const nextConfig: AutoBackupConfig = {
           ...currentCfg,
@@ -4538,13 +4940,13 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           },
           uid
         );
-        if (trigger === 'manual') {
+        if (trigger === 'manual' && auth.currentUser?.uid === uid) {
           notify('error', 'Manual Firestore backup failed. Check your connection and try again.');
         }
         return null;
       } finally {
         backupInFlightRef.current = false;
-        setBackupRunning(false);
+        if (auth.currentUser?.uid === uid) setBackupRunning(false);
       }
     },
     [notify]
@@ -5126,6 +5528,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       authLoading,
       profileLoading,
       dataLoading,
+      firestoreSyncStatus,
+      firestoreSyncError,
+      retryFirestoreSync,
       shopProfile,
       inventory,
       sales,
@@ -5169,6 +5574,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       createChargingTicket,
       markChargingReady,
       deliverChargingTicket,
+      undoChargingBatteryHandover,
       updateChargingPayment,
       deleteChargingTicket,
       createBatteryReturn,
@@ -5228,6 +5634,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       authLoading,
       profileLoading,
       dataLoading,
+      firestoreSyncStatus,
+      firestoreSyncError,
+      retryFirestoreSync,
       shopProfile,
       inventory,
       sales,

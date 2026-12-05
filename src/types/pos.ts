@@ -323,6 +323,7 @@ export type ActivityLogAction =
   | 'charging_create'
   | 'charging_ready'
   | 'charging_deliver'
+  | 'charging_handover_undo'
   | 'charging_edit'
   | 'charging_delete'
   | 'tehzab_create'

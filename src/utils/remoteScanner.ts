@@ -8,6 +8,7 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  Timestamp,
   updateDoc,
   where,
 } from 'firebase/firestore';
@@ -23,6 +24,7 @@ export interface RemotePairParams {
 export interface RemoteScannerSessionInfo extends RemotePairParams {
   pairUrl: string;
   createdAtMs?: number;
+  claimExpiresAtMs?: number;
 }
 
 export type RemotePushResult =
@@ -34,22 +36,43 @@ const TOKEN_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123
 
 const PC_SESSION_STORAGE_PREFIX = 'al_makka_pc_scanner_session_v1_';
 const PHONE_PAIR_STORAGE_KEY = 'al_makka_phone_scanner_pair_v1';
+const PHONE_DEVICE_STORAGE_PREFIX = 'al_makka_phone_scanner_device_v1_';
 const SESSION_MAX_AGE_MS = 46 * 60 * 60 * 1000; // Matches 48h Firestore rule window with 2h safety margin
+const PAIR_CLAIM_WINDOW_MS = 5 * 60 * 1000;
+const PUBLIC_PAIRING_ORIGIN = 'https://al-makkah-pos.vercel.app';
 
 export function generateRandomToken(length: number): string {
-  const bytes = new Uint8Array(length);
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < length; i += 1) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
+  if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+    throw new Error('Secure pairing is not supported by this browser. Open the HTTPS app in a current browser.');
   }
+  const bytes = new Uint8Array(length);
+  crypto.getRandomValues(bytes);
   let out = '';
   for (let i = 0; i < length; i += 1) {
     out += TOKEN_ALPHABET[bytes[i] % TOKEN_ALPHABET.length];
   }
   return out;
+}
+
+async function hashPairSecret(pairSecret: string): Promise<string> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    throw new Error('Secure pairing requires HTTPS and Web Crypto support.');
+  }
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(pairSecret));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export function getOrCreatePhoneScannerDeviceId(sessionId: string): string {
+  const storageKey = `${PHONE_DEVICE_STORAGE_PREFIX}${sessionId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  try {
+    const stored = localStorage.getItem(storageKey);
+    if (stored && /^[a-zA-Z0-9_-]{24,64}$/.test(stored)) return stored;
+    const generated = generateRandomToken(32);
+    localStorage.setItem(storageKey, generated);
+    return generated;
+  } catch {
+    return generateRandomToken(32);
+  }
 }
 
 export function detectMobileDeviceLabel(): string {
@@ -145,10 +168,15 @@ async function ensureRemoteOwnerProfileExists(uid: string, cleanShopName: string
 }
 
 export function buildPairUrl(params: RemotePairParams): string {
+  const isLocalHost =
+    typeof window !== 'undefined' &&
+    /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(window.location.hostname);
   const origin =
-    typeof window !== 'undefined' && window.location?.origin
+    typeof window !== 'undefined' &&
+    window.location.protocol === 'https:' &&
+    !isLocalHost
       ? window.location.origin
-      : 'https://al-makka-battery.app';
+      : PUBLIC_PAIRING_ORIGIN;
   const qs = new URLSearchParams({
     pair: params.sessionId,
     o: params.ownerId,
@@ -247,13 +275,18 @@ export function loadActivePcScannerSession(ownerId: string): RemoteScannerSessio
       localStorage.removeItem(pcSessionKey(ownerId));
       return null;
     }
+    const claimExpiresAtMs =
+      typeof parsed.claimExpiresAtMs === 'number'
+        ? parsed.claimExpiresAtMs
+        : createdAtMs + PAIR_CLAIM_WINDOW_MS;
     return {
       sessionId: parsed.sessionId,
       ownerId: parsed.ownerId,
       pairSecret: parsed.pairSecret,
       shopName: (parsed.shopName || 'Al Makka Battery').slice(0, 100),
-      pairUrl: parsed.pairUrl || buildPairUrl(parsed),
+      pairUrl: buildPairUrl(parsed),
       createdAtMs,
+      claimExpiresAtMs,
     };
   } catch {
     return null;
@@ -348,11 +381,24 @@ export async function createRemoteScannerSession(
   ownerId: string,
   shopName: string
 ): Promise<RemoteScannerSessionInfo> {
-  await auth.authStateReady();
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('You are offline. Connect to the internet and tap Retry QR.');
+  }
+
+  if (!auth.currentUser) {
+    await withTimeout(
+      auth.authStateReady(),
+      5000,
+      'Authentication took too long. Refresh the page or tap Retry QR.'
+    );
+  }
   const activeUser = auth.currentUser;
-  const effectiveOwnerId = (ownerId || activeUser?.uid || '').trim();
-  if (!activeUser || !effectiveOwnerId) {
+  if (!activeUser) {
     throw new Error('Please sign in first to pair a mobile camera.');
+  }
+  const effectiveOwnerId = activeUser.uid;
+  if (ownerId && ownerId !== effectiveOwnerId) {
+    throw new Error('Pairing owner does not match the currently signed-in shop account.');
   }
   if (!activeUser.emailVerified) {
     throw new Error('Please verify your email address before pairing a mobile camera.');
@@ -360,6 +406,8 @@ export async function createRemoteScannerSession(
 
   const sessionId = `rs_${generateRandomToken(20)}`;
   const pairSecret = generateRandomToken(32);
+  const pairTokenHash = await hashPairSecret(pairSecret);
+  const claimExpiresAt = Timestamp.fromMillis(Date.now() + PAIR_CLAIM_WINDOW_MS);
   const cleanShopName = (shopName || 'Al Makka Battery').trim().slice(0, 100) || 'Al Makka Battery';
 
   const writeSession = () =>
@@ -367,7 +415,10 @@ export async function createRemoteScannerSession(
       setDoc(doc(db, 'remoteScanners', sessionId), {
         ownerId: effectiveOwnerId,
         shopName: cleanShopName,
-        pairSecret,
+        pairTokenHash,
+        claimDeviceId: '',
+        claimProof: '',
+        claimExpiresAt,
         status: 'active',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -404,6 +455,7 @@ export async function createRemoteScannerSession(
     ...params,
     pairUrl: buildPairUrl(params),
     createdAtMs: Date.now(),
+    claimExpiresAtMs: claimExpiresAt.toMillis(),
   };
 
   saveActivePcScannerSession(session);
@@ -417,15 +469,48 @@ export async function createRemoteScannerSession(
 export async function checkRemoteScannerSessionStatus(
   sessionId: string
 ): Promise<'active' | 'closed' | 'offline'> {
+  const sessionRef = doc(db, 'remoteScanners', sessionId);
   try {
     const snap = await withTimeout(
-      getDoc(doc(db, 'remoteScanners', sessionId)),
+      getDoc(sessionRef),
       6000,
       'Timed out checking session status.'
     );
     if (!snap.exists()) return 'closed';
-    const data = snap.data() as { status?: string };
-    return data.status === 'active' ? 'active' : 'closed';
+    const data = snap.data() as {
+      status?: string;
+      claimDeviceId?: string;
+      claimExpiresAt?: Timestamp;
+      pairTokenHash?: string;
+      createdAt?: Timestamp;
+    };
+    if (
+      data.status !== 'active' ||
+      !data.pairTokenHash ||
+      !data.claimExpiresAt ||
+      !data.createdAt ||
+      Date.now() - data.createdAt.toMillis() > SESSION_MAX_AGE_MS
+    ) {
+      try {
+        await deleteDoc(sessionRef);
+      } catch (cleanupError) {
+        console.warn('Could not remove an expired mobile pairing session.', cleanupError);
+      }
+      return 'closed';
+    }
+    if (
+      !data.claimDeviceId &&
+      data.claimExpiresAt &&
+      data.claimExpiresAt.toMillis() <= Date.now()
+    ) {
+      try {
+        await deleteDoc(sessionRef);
+      } catch (cleanupError) {
+        console.warn('Could not remove an expired mobile pairing session.', cleanupError);
+      }
+      return 'closed';
+    }
+    return 'active';
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : '';
     if (msg.includes('permission') || msg.includes('denied')) {
@@ -535,6 +620,43 @@ export function subscribeToRemoteScans(
   };
 }
 
+export async function claimRemoteScannerSession(
+  params: RemotePairParams,
+  claimDeviceId: string
+): Promise<RemotePushResult> {
+  if (!/^[a-zA-Z0-9_-]{24,64}$/.test(claimDeviceId)) {
+    return {
+      ok: false,
+      reason: 'session_closed',
+      message: 'This phone could not create a secure pairing identity. Scan a new QR code.',
+    };
+  }
+  try {
+    const claimProof = await hashPairSecret(params.pairSecret);
+    await updateDoc(doc(db, 'remoteScanners', params.sessionId), {
+      claimDeviceId,
+      claimProof,
+      updatedAt: serverTimestamp(),
+    });
+    return { ok: true };
+  } catch (error) {
+    const code = getFirebaseErrorCode(error);
+    const message = error instanceof Error ? error.message.toLowerCase() : '';
+    if (code.includes('permission-denied') || message.includes('missing or insufficient permissions')) {
+      return {
+        ok: false,
+        reason: 'session_closed',
+        message: 'Pairing expired or this QR is already claimed by another phone. Generate a fresh QR on the PC.',
+      };
+    }
+    return {
+      ok: false,
+      reason: 'network_error',
+      message: 'Could not pair with the PC. Check the phone internet connection and retry.',
+    };
+  }
+}
+
 /**
  * Mobile phone pushes a connection ping or scanned bill QR code to the paired PC session.
  * Automatically retries transient wake-up network errors so switching apps on mobile never breaks scanning.
@@ -542,17 +664,36 @@ export function subscribeToRemoteScans(
 export async function pushRemoteScanEvent(
   params: RemotePairParams,
   eventType: 'connect' | 'scan',
-  scanCode: string
+  scanCode: string,
+  claimDeviceId: string
 ): Promise<RemotePushResult> {
   const deviceLabel = detectMobileDeviceLabel().slice(0, 60);
   const safeCode = scanCode.trim().slice(0, 600);
+  if (!/^[a-zA-Z0-9_-]{24,64}$/.test(claimDeviceId)) {
+    return {
+      ok: false,
+      reason: 'session_closed',
+      message: 'This phone is not securely paired. Scan a fresh QR code.',
+    };
+  }
+  let pairTokenHash: string;
+  try {
+    pairTokenHash = await hashPairSecret(params.pairSecret);
+  } catch {
+    return {
+      ok: false,
+      reason: 'network_error',
+      message: 'Secure pairing is unavailable. Open the scanner through the HTTPS app in a current browser.',
+    };
+  }
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const scanId = `ev_${Date.now()}_${generateRandomToken(8)}`;
     try {
       await setDoc(doc(db, 'remoteScanners', params.sessionId, 'scans', scanId), {
         ownerId: params.ownerId,
-        pairSecret: params.pairSecret,
+        pairTokenHash,
+        claimDeviceId,
         eventType,
         scanCode: safeCode,
         deviceLabel,
