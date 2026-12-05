@@ -80,7 +80,27 @@ export class ErrorBoundary extends React.Component<
     } catch {
       // Ignore storage restrictions
     }
-    window.location.reload();
+    const finalizeReload = () => window.location.reload();
+    try {
+      const tasks: Promise<unknown>[] = [];
+      if (typeof caches !== 'undefined') {
+        tasks.push(caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k)))));
+      }
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        tasks.push(
+          navigator.serviceWorker
+            .getRegistrations()
+            .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+        );
+      }
+      if (tasks.length > 0) {
+        void Promise.allSettled(tasks).finally(finalizeReload);
+        return;
+      }
+    } catch {
+      // Fallback to direct reload
+    }
+    finalizeReload();
   };
 
   render() {

@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   onSnapshot,
   query,
   serverTimestamp,
@@ -10,7 +11,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { db } from '../firebase';
+import { auth, db } from '../firebase';
 
 export interface RemotePairParams {
   sessionId: string;
@@ -59,6 +60,88 @@ export function detectMobileDeviceLabel(): string {
   if (/Samsung|SM-/i.test(ua)) return 'Samsung Phone';
   if (/Android/i.test(ua)) return 'Android Phone';
   return 'Mobile Camera';
+}
+
+const REMOTE_SESSION_TIMEOUT_MS = 12_000;
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(timeoutMessage)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+function getFirebaseErrorCode(err: unknown): string {
+  return typeof err === 'object' && err !== null && 'code' in err
+    ? String((err as { code?: unknown }).code || '').toLowerCase()
+    : '';
+}
+
+function formatRemoteSessionError(err: unknown): Error {
+  const code = getFirebaseErrorCode(err);
+  const raw = err instanceof Error ? err.message : String(err || '');
+  if (/database.*\(default\).*not found/i.test(raw)) {
+    return new Error(
+      'Firebase Firestore is not initialized. Create the "(default)" Firestore database for this app, then tap Retry QR.'
+    );
+  }
+  if (code.includes('permission-denied') || /missing or insufficient permissions/i.test(raw)) {
+    return new Error(
+      'Permission denied creating pairing session. Ensure your shop profile is loaded and account email is verified, then tap Retry QR.'
+    );
+  }
+  if (code.includes('unavailable') || code.includes('deadline-exceeded')) {
+    return new Error('Network unavailable while reaching Firebase. Check internet and tap Retry QR.');
+  }
+  if (raw.trim()) {
+    return err instanceof Error ? err : new Error(raw);
+  }
+  return new Error('Could not generate mobile pairing QR. Check internet connection and tap Retry QR.');
+}
+
+async function ensureRemoteOwnerProfileExists(uid: string, cleanShopName: string): Promise<void> {
+  const profileRef = doc(db, 'shops', uid);
+  try {
+    const snap = await withTimeout(
+      getDocFromServer(profileRef),
+      6000,
+      'Timed out verifying shop profile.'
+    );
+    if (snap.exists()) return;
+  } catch {
+    // Attempt creating default shop profile if missing or server probe failed
+  }
+
+  const activeUser = auth.currentUser;
+  const email = (activeUser?.email || 'owner@almakkabattery.com').trim().slice(0, 120);
+  const username = (activeUser?.displayName || 'Shop Owner').trim().slice(0, 60) || 'Shop Owner';
+  await withTimeout(
+    setDoc(profileRef, {
+      ownerId: uid,
+      shopName: cleanShopName,
+      username,
+      email: email.length >= 3 ? email : 'owner@almakkabattery.com',
+      phone: '',
+      address: '',
+      currency: 'Rs.',
+      receiptFooter:
+        'We have no other branch. New and second-hand battery & solar system repair work is done satisfactorily. Solar system installation is available.',
+      defaultTehzabRatePerLiter: 120,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    }),
+    REMOTE_SESSION_TIMEOUT_MS,
+    'Timed out initializing shop profile.'
+  );
 }
 
 export function buildPairUrl(params: RemotePairParams): string {
@@ -265,22 +348,54 @@ export async function createRemoteScannerSession(
   ownerId: string,
   shopName: string
 ): Promise<RemoteScannerSessionInfo> {
+  await auth.authStateReady();
+  const activeUser = auth.currentUser;
+  const effectiveOwnerId = (ownerId || activeUser?.uid || '').trim();
+  if (!activeUser || !effectiveOwnerId) {
+    throw new Error('Please sign in first to pair a mobile camera.');
+  }
+  if (!activeUser.emailVerified) {
+    throw new Error('Please verify your email address before pairing a mobile camera.');
+  }
+
   const sessionId = `rs_${generateRandomToken(20)}`;
   const pairSecret = generateRandomToken(32);
   const cleanShopName = (shopName || 'Al Makka Battery').trim().slice(0, 100) || 'Al Makka Battery';
 
-  await setDoc(doc(db, 'remoteScanners', sessionId), {
-    ownerId,
-    shopName: cleanShopName,
-    pairSecret,
-    status: 'active',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  const writeSession = () =>
+    withTimeout(
+      setDoc(doc(db, 'remoteScanners', sessionId), {
+        ownerId: effectiveOwnerId,
+        shopName: cleanShopName,
+        pairSecret,
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+      REMOTE_SESSION_TIMEOUT_MS,
+      'Pairing request timed out (12s). Check internet connection and tap Retry QR.'
+    );
+
+  try {
+    await writeSession();
+  } catch (err) {
+    const code = getFirebaseErrorCode(err);
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    if (code.includes('permission-denied') || msg.includes('missing or insufficient permissions')) {
+      try {
+        await ensureRemoteOwnerProfileExists(effectiveOwnerId, cleanShopName);
+        await writeSession();
+      } catch (retryErr) {
+        throw formatRemoteSessionError(retryErr);
+      }
+    } else {
+      throw formatRemoteSessionError(err);
+    }
+  }
 
   const params: RemotePairParams = {
     sessionId,
-    ownerId,
+    ownerId: effectiveOwnerId,
     pairSecret,
     shopName: cleanShopName,
   };
@@ -303,7 +418,11 @@ export async function checkRemoteScannerSessionStatus(
   sessionId: string
 ): Promise<'active' | 'closed' | 'offline'> {
   try {
-    const snap = await getDoc(doc(db, 'remoteScanners', sessionId));
+    const snap = await withTimeout(
+      getDoc(doc(db, 'remoteScanners', sessionId)),
+      6000,
+      'Timed out checking session status.'
+    );
     if (!snap.exists()) return 'closed';
     const data = snap.data() as { status?: string };
     return data.status === 'active' ? 'active' : 'closed';

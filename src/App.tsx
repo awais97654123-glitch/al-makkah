@@ -5,6 +5,10 @@ import { AuthScreen } from './components/AuthScreen';
 import { Layout } from './components/Layout';
 import { SellingPage } from './pages/SellingPage';
 import { BarcodeQuickBillModal } from './components/BarcodeQuickBillModal';
+import { ReceiptModal } from './components/ReceiptModal';
+import { UniversalBillScannerModal } from './components/UniversalBillScannerModal';
+import { PublicBillViewer } from './components/PublicBillViewer';
+import { MobileRemoteScanner } from './components/MobileRemoteScanner';
 import type { NavPage, ShopBarcodeItem } from './types/pos';
 import { decodeBillFromUrlParam, type PublicBillPayload } from './utils/qrBill';
 import { lazyWithRetry } from './utils/lazyRetry';
@@ -17,7 +21,8 @@ import {
   type RemotePairParams,
 } from './utils/remoteScanner';
 
-// Code-split secondary views & heavy modals (QR/jsQR/Recharts) for ultra-fast initial load
+// Code-split secondary pages (Recharts/secondary workflows) for fast initial load,
+// while core print/scanner/QR views stay statically bundled so Vercel updates never break Print or QR Scan.
 const loadDashboardPage = () => import('./pages/DashboardPage');
 const loadInventoryPage = () => import('./pages/InventoryPage');
 const loadChargingPage = () => import('./pages/ChargingPage');
@@ -29,10 +34,6 @@ const loadWarrantyPage = () => import('./pages/WarrantyPage');
 const loadClaimsPage = () => import('./pages/ClaimsPage');
 const loadHistoryPage = () => import('./pages/HistoryPage');
 const loadSettingsPage = () => import('./pages/SettingsPage');
-const loadReceiptModal = () => import('./components/ReceiptModal');
-const loadUniversalScannerModal = () => import('./components/UniversalBillScannerModal');
-const loadPublicBillViewer = () => import('./components/PublicBillViewer');
-const loadMobileRemoteScanner = () => import('./components/MobileRemoteScanner');
 
 const PAGE_PREFETCHERS: Partial<Record<NavPage, () => Promise<unknown>>> = {
   dashboard: loadDashboardPage,
@@ -80,18 +81,6 @@ const HistoryPage = lazyWithRetry(() =>
 );
 const SettingsPage = lazyWithRetry(() =>
   loadSettingsPage().then((m) => ({ default: m.SettingsPage }))
-);
-const ReceiptModal = lazyWithRetry(() =>
-  loadReceiptModal().then((m) => ({ default: m.ReceiptModal }))
-);
-const UniversalBillScannerModal = lazyWithRetry(() =>
-  loadUniversalScannerModal().then((m) => ({ default: m.UniversalBillScannerModal }))
-);
-const PublicBillViewer = lazyWithRetry(() =>
-  loadPublicBillViewer().then((m) => ({ default: m.PublicBillViewer }))
-);
-const MobileRemoteScanner = lazyWithRetry(() =>
-  loadMobileRemoteScanner().then((m) => ({ default: m.MobileRemoteScanner }))
 );
 
 const PAGE_STORAGE_KEY = 'al_makka_active_page';
@@ -256,7 +245,6 @@ function AppShell() {
   useEffect(() => {
     if (!canEnterWorkspace) return;
     const warmPrimaryBatch = () => {
-      void loadReceiptModal();
       void loadDashboardPage();
       void loadInventoryPage();
       void loadChargingPage();
@@ -349,26 +337,20 @@ function AppShell() {
         </div>
       </Layout>
 
-      {activeReceipt && (
-        <Suspense fallback={null}>
-          <ReceiptModal />
-        </Suspense>
-      )}
+      {activeReceipt && <ReceiptModal />}
 
       <BarcodeQuickBillModal onOpenBillScan={handleRouteExternalBillScan} />
 
       {(scannerMounted || universalScannerOpen || mobileScannerConnected) && (
-        <Suspense fallback={null}>
-          <UniversalBillScannerModal
-            open={universalScannerOpen}
-            openMobilePairSignal={openMobilePairSignal}
-            onOpen={handleOpenScanner}
-            onClose={handleCloseScanner}
-            onMobileConnectionChange={setMobileScannerConnected}
-            onBarcodeScanned={handleBarcodeScanned}
-            externalScanPayload={externalScanPayload}
-          />
-        </Suspense>
+        <UniversalBillScannerModal
+          open={universalScannerOpen}
+          openMobilePairSignal={openMobilePairSignal}
+          onOpen={handleOpenScanner}
+          onClose={handleCloseScanner}
+          onMobileConnectionChange={setMobileScannerConnected}
+          onBarcodeScanned={handleBarcodeScanned}
+          externalScanPayload={externalScanPayload}
+        />
       )}
     </>
   );
@@ -399,20 +381,12 @@ export default function App() {
 
   // If opened on a mobile phone via PC's Pairing QR (?pair=...), launch the Mobile Camera Scanner immediately
   if (pairParams) {
-    return (
-      <Suspense fallback={<PageFallback />}>
-        <MobileRemoteScanner params={pairParams} onExit={handleExitRemoteScanner} />
-      </Suspense>
-    );
+    return <MobileRemoteScanner params={pairParams} onExit={handleExitRemoteScanner} />;
   }
 
   // If opened from ANY scanned QR code (?bill=...), immediately display the direct Digital Bill Image
   if (publicBill) {
-    return (
-      <Suspense fallback={<PageFallback />}>
-        <PublicBillViewer payload={publicBill} onExitToApp={handleExitPublicBill} />
-      </Suspense>
-    );
+    return <PublicBillViewer payload={publicBill} onExitToApp={handleExitPublicBill} />;
   }
 
   return (
