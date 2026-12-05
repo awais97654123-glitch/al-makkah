@@ -422,13 +422,132 @@ export function encodeBillToUrl(receipt: ReceiptData, shop: ShopProfile): string
   return `${origin}/?bill=${encoded}`;
 }
 
-export function buildWhatsAppShareUrl(phone: string, message: string): string {
-  let digits = phone.replace(/\D/g, '');
+export function normalizeWhatsAppPhone(phone: string): string {
+  let digits = (phone || '').replace(/\D/g, '');
   if (digits.startsWith('00')) digits = digits.slice(2);
   if (/^03\d{9}$/.test(digits)) digits = `92${digits.slice(1)}`;
-  const recipient = digits.length >= 8 && digits.length <= 15 ? digits : '';
+  else if (/^3\d{9}$/.test(digits)) digits = `92${digits}`;
+  return digits.length >= 8 && digits.length <= 15 ? digits : '';
+}
+
+export function buildWhatsAppShareUrl(phone: string, message: string): string {
+  const recipient = normalizeWhatsAppPhone(phone);
   const recipientQuery = recipient ? `phone=${recipient}&` : '';
   return `whatsapp://send?${recipientQuery}text=${encodeURIComponent(message)}`;
+}
+
+export function buildWhatsAppWebUrl(phone: string, message: string): string {
+  const recipient = normalizeWhatsAppPhone(phone);
+  if (recipient) {
+    return `https://wa.me/${recipient}?text=${encodeURIComponent(message)}`;
+  }
+  return `https://api.whatsapp.com/send?text=${encodeURIComponent(message)}`;
+}
+
+export function buildWhatsAppBillMessage(
+  receipt: ReceiptData,
+  shop: ShopProfile,
+  billUrl = ''
+): string {
+  const payload = buildPublicBillPayload(receipt, shop);
+  const currency = payload.c || 'Rs.';
+  const lines: string[] = [];
+
+  lines.push(`*${payload.s}*`);
+  const shopPhones = [payload.p, payload.mb].filter(Boolean).join(' / ');
+  if (shopPhones) lines.push(`Tel: ${shopPhones}`);
+  if (payload.a) lines.push(payload.a);
+  lines.push('------------------------');
+  lines.push(`*Bill No:* ${payload.no}`);
+  lines.push(`*Date:* ${payload.ts || formatDateDisplay(payload.d)}`);
+  lines.push(`*Customer:* ${payload.cn}`);
+  if (payload.m) lines.push(`*Mobile:* ${payload.m}`);
+
+  if (payload.it && payload.it.length > 0) {
+    lines.push('');
+    lines.push('*Items:*');
+    payload.it.forEach((item, idx) => {
+      const metaParts = [
+        item.w && item.w !== '—' ? `Warr: ${item.w}` : '',
+        item.sn ? `S/N: ${item.sn}` : '',
+        item.hs === 'received' ? 'Received' : item.hs === 'pending' ? 'Charging' : '',
+      ].filter(Boolean);
+      const meta = metaParts.length > 0 ? ` (${metaParts.join(', ')})` : '';
+      lines.push(
+        `${idx + 1}. ${item.n} × ${item.q}${meta} — ${currency} ${formatReceiptNumber(item.am)}`
+      );
+    });
+  } else {
+    const specText = payload.sp ? ` (${payload.sp})` : '';
+    const qtyText = payload.q && payload.q > 1 ? ` × ${payload.q}` : '';
+    lines.push(`*Item:* ${payload.bn}${specText}${qtyText}`);
+    if (payload.w && !/^(no|none|no warranty|n\/a|-|0)$/i.test(payload.w.trim())) {
+      lines.push(`*Warranty:* ${payload.w}`);
+    }
+  }
+
+  lines.push('------------------------');
+  if (payload.dc && payload.dc > 0) {
+    lines.push(`Discount: - ${currency} ${formatReceiptNumber(payload.dc)}`);
+  }
+  if (payload.pscr && payload.pscr > 0) {
+    lines.push(`Old Battery / Scrap: ${currency} ${formatReceiptNumber(payload.pscr)}`);
+  }
+  if (payload.pb && payload.pb > 0) {
+    lines.push(`Bank Transfer: ${currency} ${formatReceiptNumber(payload.pb)}`);
+  }
+  if (payload.pc && payload.pc > 0) {
+    lines.push(`Cash Paid: ${currency} ${formatReceiptNumber(payload.pc)}`);
+  }
+
+  const totalLabel = payload.k === 'r' ? 'Refund Amount' : 'Total Amount';
+  lines.push(`*${totalLabel}: ${currency} ${formatReceiptNumber(payload.tot)}*`);
+
+  if (payload.ws === 'out') {
+    lines.push('*Warranty Status:* WARRANTY OUT (Claimed)');
+  } else if (payload.ws === 'expired') {
+    lines.push('*Warranty Status:* Expired');
+  }
+  if (payload.ps) {
+    lines.push(`*Payment:* ${payload.ps === 'paid' ? 'Paid' : 'Pending'}`);
+  }
+  if (payload.st) {
+    const statusText =
+      payload.st === 'received'
+        ? 'All Batteries Received'
+        : payload.st === 'partial'
+        ? `Partial (${payload.rc || 0}/${payload.bc || 0} received)`
+        : payload.st === 'ready'
+        ? 'Ready for Pickup'
+        : 'On Charging';
+    lines.push(`*Status:* ${statusText}`);
+  }
+  if (payload.nt) {
+    lines.push(`Note: ${payload.nt}`);
+  }
+
+  if (billUrl && !isLocalBillUrl(billUrl)) {
+    lines.push('');
+    lines.push(`Digital Bill: ${billUrl}`);
+  }
+
+  lines.push('');
+  lines.push('Thank you for your business!');
+  return lines.join('\n');
+}
+
+export async function renderBillToPngBlob(
+  payload: PublicBillPayload,
+  qrCanvas: HTMLCanvasElement | null
+): Promise<Blob | null> {
+  const dataUrl = renderBillToPngDataUrl(payload, qrCanvas);
+  if (!dataUrl) return null;
+  try {
+    const res = await fetch(dataUrl);
+    return await res.blob();
+  } catch {
+    return null;
+  }
 }
 
 export function isLocalBillUrl(url: string): boolean {

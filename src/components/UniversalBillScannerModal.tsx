@@ -30,6 +30,7 @@ import {
   ShieldAlert,
   AlertTriangle,
   ClipboardCheck,
+  MessageCircle,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { auth } from '../firebase';
@@ -2654,6 +2655,18 @@ export function UniversalBillScannerModal({
                     >
                       <Printer className="w-3.5 h-3.5" />
                       Print Bill
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveReceipt(activeBill, false, 'whatsapp');
+                        handleCloseAll();
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg cursor-pointer"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      Send WhatsApp
                     </button>
 
                     {canEditActiveBill && (

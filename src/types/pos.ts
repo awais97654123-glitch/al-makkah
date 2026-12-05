@@ -310,6 +310,7 @@ export type ActivityLogCategory =
 
 export type ActivityLogAction =
   | 'bill_print'
+  | 'bill_whatsapp'
   | 'bill_search'
   | 'combined_bill_create'
   | 'combined_bill_delete'

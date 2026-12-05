@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   Calendar,
   Eye,
+  MessageCircle,
 } from 'lucide-react';
 import { useShop } from '../context/ShopContext';
 import type { TehzabSale } from '../types/pos';
@@ -764,9 +765,21 @@ export const TehzabPage = React.memo(function TehzabPage() {
                                   type="button"
                                   onClick={() => setActiveReceipt({ kind: 'tehzab', data: sale }, false)}
                                   aria-label={`Open bill for ${sale.customerName}`}
+                                  title="Print or View Bill"
                                   className="p-1.5 text-slate-500 hover:text-emerald-700 hover:bg-emerald-50 rounded-md cursor-pointer"
                                 >
                                   <Eye className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setActiveReceipt({ kind: 'tehzab', data: sale }, false, 'whatsapp')
+                                  }
+                                  aria-label={`Send WhatsApp bill for ${sale.customerName}`}
+                                  title="Send Bill via WhatsApp"
+                                  className="p-1.5 text-emerald-700 hover:bg-emerald-50 rounded-md cursor-pointer"
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" />
                                 </button>
                                 <button
                                   type="button"
@@ -911,6 +924,24 @@ export const TehzabPage = React.memo(function TehzabPage() {
                               </>
                             ) : (
                               <>
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveReceipt({ kind: 'tehzab', data: sale }, false)}
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 rounded-lg cursor-pointer"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  Bill
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setActiveReceipt({ kind: 'tehzab', data: sale }, false, 'whatsapp')
+                                  }
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 rounded-lg cursor-pointer"
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" />
+                                  WhatsApp
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => startEdit(sale)}

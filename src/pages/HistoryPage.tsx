@@ -12,6 +12,7 @@ import {
   TrendingUp,
   TrendingDown,
   FileText,
+  MessageCircle,
 } from 'lucide-react';
 import { useShop } from '../context/ShopContext';
 import type { HistoryCategory } from '../types/pos';
@@ -431,13 +432,17 @@ export const HistoryPage = React.memo(function HistoryPage() {
   );
 
   const openTerminalReceipt = useCallback(
-    (trm: (typeof terminalSales)[number], autoPrint: boolean) => {
+    (
+      trm: (typeof terminalSales)[number],
+      autoPrint: boolean,
+      initialTab: 'preview' | 'whatsapp' = 'preview'
+    ) => {
       // If this terminal sale was created from a Combined Bill, open that exact Combined Bill!
       const linkedCombined = combinedBills.find((b) =>
         b.items.some((it) => it.category === 'terminal' && it.linkedDocId === trm.id)
       );
       if (linkedCombined) {
-        setActiveReceipt({ kind: 'combined', data: linkedCombined }, autoPrint);
+        setActiveReceipt({ kind: 'combined', data: linkedCombined }, autoPrint, initialTab);
         return;
       }
       const receiptNo = `TRM-${trm.saleDate.replace(/-/g, '').slice(-6)}-${trm.id.slice(-4).toUpperCase()}`;
@@ -475,7 +480,8 @@ export const HistoryPage = React.memo(function HistoryPage() {
             updatedAt: trm.updatedAt,
           },
         },
-        autoPrint
+        autoPrint,
+        initialTab
       );
     },
     [combinedBills, setActiveReceipt]
@@ -1174,6 +1180,9 @@ export const HistoryPage = React.memo(function HistoryPage() {
                               setConfirmDeleteId={setConfirmDeleteId}
                               onSee={() => setActiveReceipt({ kind: 'combined', data: bill }, false)}
                               onPrint={() => setActiveReceipt({ kind: 'combined', data: bill }, true)}
+                              onWhatsApp={() =>
+                                setActiveReceipt({ kind: 'combined', data: bill }, false, 'whatsapp')
+                              }
                               onDelete={() => void deleteCombinedBill(bill.id)}
                             />
                           </div>
@@ -1287,6 +1296,9 @@ export const HistoryPage = React.memo(function HistoryPage() {
                             setConfirmDeleteId={setConfirmDeleteId}
                             onSee={() => setActiveReceipt({ kind: 'battery', data: sale }, false)}
                             onPrint={() => setActiveReceipt({ kind: 'battery', data: sale }, true)}
+                            onWhatsApp={() =>
+                              setActiveReceipt({ kind: 'battery', data: sale }, false, 'whatsapp')
+                            }
                             onDelete={() => void deleteBatterySale(sale.id)}
                           />
                         </td>
@@ -1355,6 +1367,9 @@ export const HistoryPage = React.memo(function HistoryPage() {
                           setConfirmDeleteId={setConfirmDeleteId}
                           onSee={() => setActiveReceipt({ kind: 'tehzab', data: tz }, false)}
                           onPrint={() => setActiveReceipt({ kind: 'tehzab', data: tz }, true)}
+                          onWhatsApp={() =>
+                            setActiveReceipt({ kind: 'tehzab', data: tz }, false, 'whatsapp')
+                          }
                           onDelete={() => void deleteTehzabSale(tz.id)}
                         />
                       </td>
@@ -1400,6 +1415,7 @@ export const HistoryPage = React.memo(function HistoryPage() {
                           setConfirmDeleteId={setConfirmDeleteId}
                           onSee={() => openTerminalReceipt(trm, false)}
                           onPrint={() => openTerminalReceipt(trm, true)}
+                          onWhatsApp={() => openTerminalReceipt(trm, false, 'whatsapp')}
                           onDelete={() => void deleteTerminalSale(trm.id)}
                         />
                       </td>
@@ -1463,6 +1479,9 @@ export const HistoryPage = React.memo(function HistoryPage() {
                           setConfirmDeleteId={setConfirmDeleteId}
                           onSee={() => setActiveReceipt({ kind: 'return', data: ret }, false)}
                           onPrint={() => setActiveReceipt({ kind: 'return', data: ret }, true)}
+                          onWhatsApp={() =>
+                            setActiveReceipt({ kind: 'return', data: ret }, false, 'whatsapp')
+                          }
                           onDelete={() => void deleteBatteryReturn(ret.id)}
                         />
                       </td>
@@ -1595,6 +1614,9 @@ export const HistoryPage = React.memo(function HistoryPage() {
                               setConfirmDeleteId={setConfirmDeleteId}
                               onSee={() => setActiveReceipt({ kind: 'charging', data: chg }, false)}
                               onPrint={() => setActiveReceipt({ kind: 'charging', data: chg }, true)}
+                              onWhatsApp={() =>
+                                setActiveReceipt({ kind: 'charging', data: chg }, false, 'whatsapp')
+                              }
                               onDelete={() => void deleteChargingTicket(chg.id)}
                             />
                           </div>
@@ -1746,6 +1768,7 @@ const RowActions = React.memo(function RowActions({
   setConfirmDeleteId,
   onSee,
   onPrint,
+  onWhatsApp,
   onDelete,
 }: {
   id: string;
@@ -1753,6 +1776,7 @@ const RowActions = React.memo(function RowActions({
   setConfirmDeleteId: (v: string | null) => void;
   onSee: () => void;
   onPrint: () => void;
+  onWhatsApp: () => void;
   onDelete: () => void;
 }) {
   if (confirmDeleteId === id) {
@@ -1798,6 +1822,15 @@ const RowActions = React.memo(function RowActions({
       >
         <Printer className="w-3.5 h-3.5" />
         Print
+      </button>
+      <button
+        type="button"
+        onClick={onWhatsApp}
+        title="Send Bill via WhatsApp"
+        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-md cursor-pointer"
+      >
+        <MessageCircle className="w-3.5 h-3.5" />
+        WhatsApp
       </button>
       <button
         type="button"

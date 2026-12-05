@@ -1,5 +1,5 @@
 import React, { useDeferredValue, useMemo, useState } from 'react';
-import { Eye, Printer, Search, RotateCcw } from 'lucide-react';
+import { Eye, MessageCircle, Printer, Search, RotateCcw } from 'lucide-react';
 import { useShop } from '../context/ShopContext';
 import type { ReturnTypeOption } from '../types/pos';
 import { formatCurrency, formatDateDisplay, getTodayDateString } from '../utils/validation';
@@ -438,6 +438,16 @@ export const ReturnsPage = React.memo(function ReturnsPage() {
                     >
                       <Printer className="w-3 h-3" />
                       Print
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setActiveReceipt({ kind: 'return', data: ret }, false, 'whatsapp')
+                      }
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
+                    >
+                      <MessageCircle className="w-3 h-3" />
+                      WhatsApp
                     </button>
                   </div>
                 </div>

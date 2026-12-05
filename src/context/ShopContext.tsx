@@ -257,8 +257,14 @@ interface ShopContextValue {
   }) => Promise<void>;
   activeReceipt: ReceiptData | null;
   autoPrintReceipt: boolean;
-  setActiveReceipt: (r: ReceiptData | null, autoPrint?: boolean) => void;
+  receiptInitialTab: 'preview' | 'whatsapp';
+  setActiveReceipt: (
+    r: ReceiptData | null,
+    autoPrint?: boolean,
+    initialTab?: 'preview' | 'whatsapp'
+  ) => void;
   clearAutoPrint: () => void;
+  clearReceiptInitialTab: () => void;
   notify: (type: ToastMessage['type'], message: string) => void;
   dismissToast: (id: string) => void;
   // Auth
@@ -648,6 +654,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
   const [activeReceipt, setActiveReceiptState] = useState<ReceiptData | null>(null);
   const [autoPrintReceipt, setAutoPrintReceipt] = useState(false);
+  const [receiptInitialTab, setReceiptInitialTab] = useState<'preview' | 'whatsapp'>('preview');
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [fatalError, setFatalError] = useState<Error | null>(null);
 
@@ -824,13 +831,25 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     throw new Error('Not authenticated');
   }, [user]);
 
-  const setActiveReceipt = useCallback((r: ReceiptData | null, autoPrint = false) => {
-    setActiveReceiptState(r);
-    setAutoPrintReceipt(Boolean(r && autoPrint));
-  }, []);
+  const setActiveReceipt = useCallback(
+    (
+      r: ReceiptData | null,
+      autoPrint = false,
+      initialTab: 'preview' | 'whatsapp' = 'preview'
+    ) => {
+      setActiveReceiptState(r);
+      setAutoPrintReceipt(Boolean(r && autoPrint));
+      setReceiptInitialTab(r ? initialTab : 'preview');
+    },
+    []
+  );
 
   const clearAutoPrint = useCallback(() => {
     setAutoPrintReceipt(false);
+  }, []);
+
+  const clearReceiptInitialTab = useCallback(() => {
+    setReceiptInitialTab('preview');
   }, []);
 
   const notify = useCallback((type: ToastMessage['type'], message: string) => {
@@ -5124,8 +5143,10 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       logActivity,
       activeReceipt,
       autoPrintReceipt,
+      receiptInitialTab,
       setActiveReceipt,
       clearAutoPrint,
+      clearReceiptInitialTab,
       notify,
       dismissToast,
       loginWithGoogle,
@@ -5221,6 +5242,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       pendingScannedBarcodes,
       activeReceipt,
       autoPrintReceipt,
+      receiptInitialTab,
       autoBackupConfig,
       vaultBackups,
       backupRunning,
@@ -5235,6 +5257,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       logActivity,
       setActiveReceipt,
       clearAutoPrint,
+      clearReceiptInitialTab,
       notify,
       dismissToast,
       findBarcodeByCode,

@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   Calendar,
   Eye,
+  MessageCircle,
 } from 'lucide-react';
 import { useShop } from '../context/ShopContext';
 import type { TerminalSale } from '../types/pos';
@@ -559,9 +560,25 @@ export const TerminalPage = React.memo(function TerminalPage() {
                                   type="button"
                                   onClick={() => setActiveReceipt({ kind: 'terminal', data: item }, false)}
                                   aria-label={`Open bill for ${item.terminalName}`}
+                                  title="Print or View Bill"
                                   className="p-1.5 text-slate-500 hover:text-indigo-700 hover:bg-indigo-50 rounded-md cursor-pointer"
                                 >
                                   <Eye className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setActiveReceipt(
+                                      { kind: 'terminal', data: item },
+                                      false,
+                                      'whatsapp'
+                                    )
+                                  }
+                                  aria-label={`Send WhatsApp bill for ${item.terminalName}`}
+                                  title="Send Bill via WhatsApp"
+                                  className="p-1.5 text-emerald-700 hover:bg-emerald-50 rounded-md cursor-pointer"
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" />
                                 </button>
                                 <button
                                   type="button"
@@ -682,18 +699,24 @@ export const TerminalPage = React.memo(function TerminalPage() {
                                 <button
                                   type="button"
                                   onClick={() => setActiveReceipt({ kind: 'terminal', data: item }, false)}
-                                  aria-label={`Open bill for ${item.terminalName}`}
-                                  className="p-1.5 text-slate-500 hover:text-indigo-700 hover:bg-indigo-50 rounded-md cursor-pointer"
-                                >
-                                  <Eye className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setActiveReceipt({ kind: 'terminal', data: item }, false)}
                                   className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 rounded-lg cursor-pointer"
                                 >
                                   <Eye className="w-3.5 h-3.5" />
                                   Bill
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setActiveReceipt(
+                                      { kind: 'terminal', data: item },
+                                      false,
+                                      'whatsapp'
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 rounded-lg cursor-pointer"
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" />
+                                  WhatsApp
                                 </button>
                                 <button
                                   type="button"

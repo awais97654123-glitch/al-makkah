@@ -9,6 +9,7 @@ import {
   QrCode,
   RotateCcw,
   Stamp,
+  MessageCircle,
 } from 'lucide-react';
 import { useShop } from '../context/ShopContext';
 import type { BatterySale, InventoryItem } from '../types/pos';
@@ -756,6 +757,18 @@ export const SellingPage = React.memo(function SellingPage() {
                           >
                             <Printer className="w-3.5 h-3.5" />
                             <span>Print</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setActiveReceipt({ kind: 'battery', data: sale }, false, 'whatsapp')
+                            }
+                            title="Send Bill via WhatsApp"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-md transition-colors cursor-pointer"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
+                            <span>WhatsApp</span>
                           </button>
 
                           {!isWarrantyOut && (

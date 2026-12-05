@@ -10,7 +10,7 @@ import {
 import { QRCodeCanvas } from 'qrcode.react';
 import type { PublicBillPayload } from '../utils/qrBill';
 import {
-  buildWhatsAppShareUrl,
+  buildWhatsAppWebUrl,
   isLocalBillUrl,
   renderBillToPngDataUrl,
 } from '../utils/qrBill';
@@ -94,15 +94,17 @@ export function PublicBillViewer({ payload, onExitToApp }: PublicBillViewerProps
 
           <div className="flex items-center gap-2">
             <a
-              href={buildWhatsAppShareUrl(
+              href={buildWhatsAppWebUrl(
                 payload.m || '',
-                `${payload.s}\nBill: ${payload.no}\n${
+                `*${payload.s}*\nBill: ${payload.no}\nCustomer: ${payload.cn}\nTotal: ${payload.c || 'Rs.'} ${payload.tot}\n${
                   isLocalBillUrl(currentUrl)
                     ? `Open this bill in the shop POS using receipt number ${payload.no}.`
                     : currentUrl
                 }`
               )}
-              title="Open the installed WhatsApp app"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Send bill via WhatsApp"
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors"
             >
               <MessageCircle className="w-3.5 h-3.5" />

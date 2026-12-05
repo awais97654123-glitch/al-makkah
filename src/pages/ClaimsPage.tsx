@@ -10,6 +10,7 @@ import {
   Calendar,
   AlertCircle,
   ArrowLeft,
+  MessageCircle,
 } from 'lucide-react';
 import { useShop } from '../context/ShopContext';
 import type { NavPage, WarrantyClaimAction } from '../types/pos';
@@ -349,6 +350,21 @@ export const ClaimsPage = React.memo(function ClaimsPage({ onNavigate }: ClaimsP
                               <Printer className="w-3.5 h-3.5" />
                               Print
                             </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setActiveReceipt(
+                                  { kind: 'warranty_claim', data: claim },
+                                  false,
+                                  'whatsapp'
+                                )
+                              }
+                              title="Send Claim Slip via WhatsApp"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-md cursor-pointer"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" />
+                              WhatsApp
+                            </button>
                           </div>
                         </td>
                       </tr>
@@ -456,6 +472,20 @@ export const ClaimsPage = React.memo(function ClaimsPage({ onNavigate }: ClaimsP
                       >
                         <Printer className="w-3.5 h-3.5" />
                         Print
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setActiveReceipt(
+                            { kind: 'warranty_claim', data: claim },
+                            false,
+                            'whatsapp'
+                          )
+                        }
+                        className="inline-flex items-center justify-center gap-1.5 h-10 px-3.5 text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-lg cursor-pointer"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        WhatsApp
                       </button>
                     </div>
                   </div>

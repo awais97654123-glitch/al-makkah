@@ -20,6 +20,7 @@ import {
   Clock,
   Smartphone,
   Plus,
+  MessageCircle,
 } from 'lucide-react';
 import { useShop } from '../context/ShopContext';
 import type { ChargingBatteryItem, ChargingTicket, PaymentStatus } from '../types/pos';
@@ -1073,6 +1074,17 @@ export const ChargingPage = React.memo(function ChargingPage({
                         <Printer className="w-3.5 h-3.5" />
                         Print
                       </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setActiveReceipt({ kind: 'charging', data: ticket }, false, 'whatsapp')
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-lg whitespace-nowrap cursor-pointer"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        WhatsApp
+                      </button>
                     </div>
                   </div>
                 );
@@ -1456,6 +1468,17 @@ export const ChargingPage = React.memo(function ChargingPage({
                 >
                   <Printer className="w-3.5 h-3.5" />
                   Print Bill
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveReceipt({ kind: 'charging', data: selectedTicket }, false, 'whatsapp');
+                    setSelectedTicketId(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg cursor-pointer"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  WhatsApp
                 </button>
                 <button
                   type="button"
