@@ -2,8 +2,10 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromCache,
   getDocFromServer,
   getDocs,
+  getDocsFromCache,
   getDocsFromServer,
   query,
   serverTimestamp,
@@ -122,8 +124,13 @@ async function fetchCollectionPreferServer<T extends { id: string }>(
     const snap = await getDocsFromServer(q);
     return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T);
   } catch {
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T);
+    try {
+      const cacheSnap = await getDocsFromCache(q);
+      return cacheSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T);
+    } catch {
+      const snap = await getDocs(q);
+      return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T);
+    }
   }
 }
 
@@ -163,12 +170,19 @@ async function fetchAllCollectionsFromDb(
     }
   } catch {
     try {
-      const cachedProf = await getDoc(doc(targetDb, 'shops', uid));
+      const cachedProf = await getDocFromCache(doc(targetDb, 'shops', uid));
       if (cachedProf.exists()) {
         shopProfile = cachedProf.data() as ShopProfile;
       }
     } catch {
-      // Ignore profile read failures on secondary database
+      try {
+        const profSnap = await getDoc(doc(targetDb, 'shops', uid));
+        if (profSnap.exists()) {
+          shopProfile = profSnap.data() as ShopProfile;
+        }
+      } catch {
+        // Ignore profile read failures on secondary database
+      }
     }
   }
 
@@ -197,7 +211,7 @@ export async function probeSecondaryShopProfile(
     if (snap.exists()) return snap.data() as ShopProfile;
   } catch {
     try {
-      const cached = await getDoc(doc(secondaryDb, 'shops', uid));
+      const cached = await getDocFromCache(doc(secondaryDb, 'shops', uid));
       if (cached.exists()) return cached.data() as ShopProfile;
     } catch {
       return null;

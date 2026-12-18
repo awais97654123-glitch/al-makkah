@@ -3,10 +3,6 @@
     {
       "database": "ai-studio-allmakkah-e740ef1e-f1ea-4d0d-a01f-ba8330a7ec04",
       "rules": "firestore.rules"
-    },
-    {
-      "database": "(default)",
-      "rules": "firestore.rules"
     }
   ],
   "emulators": {
