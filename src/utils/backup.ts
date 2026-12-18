@@ -460,15 +460,49 @@ export function exportRowsToCsv(
   triggerFileDownload('\uFEFF' + lines.join('\r\n'), filename, 'text/csv;charset=utf-8');
 }
 
+function countSnapshotCollectionItems(snap: unknown): number {
+  if (!snap || typeof snap !== 'object') return 0;
+  const s = snap as Record<string, unknown>;
+  const keys = [
+    'inventory',
+    'sales',
+    'chargingTickets',
+    'charging',
+    'returns',
+    'tehzabSales',
+    'terminalSales',
+    'expenses',
+    'warrantyClaims',
+    'barcodeItems',
+    'combinedBills',
+  ];
+  return keys.reduce(
+    (sum, k) => sum + (Array.isArray(s[k]) ? (s[k] as unknown[]).length : 0),
+    0
+  );
+}
+
 export function saveRollingRecoverySnapshot(uid: string, snapshot: object): void {
   try {
     const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '');
+    const key = `${ROLLING_SNAPSHOT_PREFIX}${safeUid}`;
+    const newCount = countSnapshotCollectionItems(snapshot);
+    if (newCount === 0) {
+      const existingRaw = localStorage.getItem(key);
+      if (existingRaw) {
+        const existingParsed = JSON.parse(existingRaw) as { data?: unknown };
+        if (countSnapshotCollectionItems(existingParsed?.data) > 0) {
+          // Never overwrite a populated local recovery snapshot with an empty state
+          return;
+        }
+      }
+    }
     const payload = {
       savedAt: new Date().toISOString(),
       uid,
       data: snapshot,
     };
-    localStorage.setItem(`${ROLLING_SNAPSHOT_PREFIX}${safeUid}`, JSON.stringify(payload));
+    localStorage.setItem(key, JSON.stringify(payload));
   } catch {
     // Ignore quota limits silently
   }

@@ -488,6 +488,76 @@ export async function deleteVaultBackup(ownerUid: string, id: string): Promise<v
   });
 }
 
+export async function readAllVaultSnapshotsForMerge(uid: string): Promise<
+  Array<{
+    shopProfile?: ShopProfile | null;
+    inventory?: InventoryItem[];
+    sales?: BatterySale[];
+    chargingTickets?: ChargingTicket[];
+    returns?: BatteryReturn[];
+    tehzabSales?: TehzabSale[];
+    terminalSales?: TerminalSale[];
+    expenses?: ShopExpense[];
+    warrantyClaims?: WarrantyClaim[];
+    barcodeItems?: ShopBarcodeItem[];
+    combinedBills?: CombinedBill[];
+  }>
+> {
+  const results: Array<{
+    shopProfile?: ShopProfile | null;
+    inventory?: InventoryItem[];
+    sales?: BatterySale[];
+    chargingTickets?: ChargingTicket[];
+    returns?: BatteryReturn[];
+    tehzabSales?: TehzabSale[];
+    terminalSales?: TerminalSale[];
+    expenses?: ShopExpense[];
+    warrantyClaims?: WarrantyClaim[];
+    barcodeItems?: ShopBarcodeItem[];
+    combinedBills?: CombinedBill[];
+  }> = [];
+
+  const toSnapshot = (backup: ShopBackupFile) => ({
+    shopProfile: backup.shopProfile || null,
+    inventory: backup.collections?.inventory || [],
+    sales: backup.collections?.sales || [],
+    chargingTickets: backup.collections?.charging || [],
+    returns: backup.collections?.returns || [],
+    tehzabSales: backup.collections?.tehzabSales || [],
+    terminalSales: backup.collections?.terminalSales || [],
+    expenses: backup.collections?.expenses || [],
+    warrantyClaims: backup.collections?.warrantyClaims || [],
+    barcodeItems: backup.collections?.barcodeItems || [],
+    combinedBills: backup.collections?.combinedBills || [],
+  });
+
+  try {
+    const summaries = await listVaultBackups(uid);
+    for (const s of summaries) {
+      const loaded = await getVaultBackupFile(uid, s.id);
+      if (loaded?.backup && (!loaded.backup.ownerUid || loaded.backup.ownerUid === uid)) {
+        results.push(toSnapshot(loaded.backup));
+      }
+    }
+  } catch {
+    // Ignore vault read failures silently
+  }
+
+  try {
+    for (const fb of readFallbackVault(uid)) {
+      if (fb.ownerUid !== uid) continue;
+      const parsed = JSON.parse(fb.backupJson) as ShopBackupFile;
+      if (parsed?.collections) {
+        results.push(toSnapshot(parsed));
+      }
+    }
+  } catch {
+    // Ignore fallback vault errors silently
+  }
+
+  return results;
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;

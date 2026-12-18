@@ -101,6 +101,7 @@ import {
 } from '../utils/backup';
 import {
   buildSafeProfilePayload,
+  countSnapshotRecords,
   mergeAllSourcesIntoPrimaryCloud,
   probeSecondaryShopProfile,
   type CloudMergeResult,
@@ -137,6 +138,7 @@ import {
   getVaultBackupFile,
   isAutoBackupDue,
   listVaultBackups,
+  readAllVaultSnapshotsForMerge,
   saveAutoBackupConfig,
   saveBackupToVault,
   type AutoBackupConfig,
@@ -178,7 +180,7 @@ const PENDING_SIGNUP_STORAGE_KEY = 'al_makka_pending_signup';
 const LEGACY_WARM_CACHE_KEY = 'al_makka_pos_warm_v1';
 const WARM_CACHE_PREFIX = 'al_makka_pos_warm_v2_';
 const LAST_UID_KEY = 'al_makka_last_uid';
-const DEVICE_MERGE_DONE_PREFIX = 'al_makka_device_merged_v1_';
+const DEVICE_MERGE_DONE_PREFIX = 'al_makka_device_merged_v2_';
 // Auto-print is disabled globally — saving a bill opens the Bill Screen with Print & WhatsApp buttons.
 function shouldAutoPrintNewBill(): boolean {
   return false;
@@ -1029,10 +1031,11 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   // Persist warm cache + rolling recovery snapshot strictly scoped to current verified UID
-  // Capped to newest 120 records per collection (IndexedDB caches 100% natively) + debounced/idle-scheduled so UI never stutters
+  // Protected so an empty transient snapshot never overwrites populated recovery snapshots before merge completes.
   useEffect(() => {
     if (!user || !user.emailVerified || !shopProfile) return;
     if (shopProfile.ownerId !== user.uid) return;
+    if (mergeInProgress) return;
     const uid = user.uid;
     let idleId: number | null = null;
     const timer = window.setTimeout(() => {
@@ -1051,8 +1054,20 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           barcodeItems: barcodeItems.slice(0, WARM_CACHE_MAX_ITEMS),
           combinedBills: combinedBills.slice(0, WARM_CACHE_MAX_ITEMS),
         };
-        writeWarmCache(snap);
         saveRollingRecoverySnapshot(uid, snap);
+        const snapCount = countSnapshotRecords(snap);
+        const existingWarm = readWarmCacheForUid(uid);
+        const existingWarmCount = countSnapshotRecords(existingWarm);
+        const pendingMergeFirstRun = (() => {
+          try {
+            return !localStorage.getItem(`${DEVICE_MERGE_DONE_PREFIX}${uid}`);
+          } catch {
+            return false;
+          }
+        })();
+        if (snapCount > 0 || existingWarmCount === 0 || !pendingMergeFirstRun) {
+          writeWarmCache(snap);
+        }
       };
       if (typeof window.requestIdleCallback === 'function') {
         idleId = window.requestIdleCallback(flush, { timeout: 4000 });
@@ -1154,15 +1169,26 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const profileRef = doc(db, 'shops', user.uid);
 
     const handleMissingProfile = async () => {
-      // First check if profile exists in secondary/legacy database (`(default)` vs named DB)
+      // Check secondary/legacy DB cache AND local warm/recovery/vault snapshots before showing setup screen
       const legacyProfile = await probeSecondaryShopProfile(
         getSecondaryFirestoreDb(),
         user.uid
       );
-      if (legacyProfile && legacyProfile.ownerId === user.uid) {
+      const vaultProfiles = !legacyProfile
+        ? await readAllVaultSnapshotsForMerge(user.uid).catch(() => [])
+        : [];
+      const fallbackRecoveredProfile =
+        legacyProfile ||
+        preMergeLocalSnapRef.current.snap?.shopProfile ||
+        readWarmCacheForUid(user.uid)?.shopProfile ||
+        getRollingRecoverySnapshotData<MergeableCollectionsSnapshot>(user.uid)?.shopProfile ||
+        vaultProfiles.map((v) => v.shopProfile).find(Boolean) ||
+        null;
+
+      if (fallbackRecoveredProfile && (!fallbackRecoveredProfile.ownerId || fallbackRecoveredProfile.ownerId === user.uid)) {
         const migratedPayload = buildSafeProfilePayload(
           user.uid,
-          legacyProfile,
+          fallbackRecoveredProfile,
           user.email || '',
           user.displayName || 'Shop Owner'
         );
@@ -5103,8 +5129,12 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         if (preMergeLocalSnapRef.current.uid === uid && preMergeLocalSnapRef.current.snap) {
           localSources.push(preMergeLocalSnapRef.current.snap);
         }
+        const warmForUid = readWarmCacheForUid(uid);
+        if (warmForUid) localSources.push(warmForUid);
         const rolling = getRollingRecoverySnapshotData<MergeableCollectionsSnapshot>(uid);
         if (rolling) localSources.push(rolling);
+        const vaultSnaps = await readAllVaultSnapshotsForMerge(uid).catch(() => []);
+        if (vaultSnaps.length > 0) localSources.push(...vaultSnaps);
 
         const result = await mergeAllSourcesIntoPrimaryCloud({
           uid,
@@ -5116,10 +5146,12 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         });
 
         await flushPendingFirestoreWrites(8000).catch(() => {});
-        try {
-          localStorage.setItem(`${DEVICE_MERGE_DONE_PREFIX}${uid}`, new Date().toISOString());
-        } catch {
-          // Ignore storage errors
+        if (result.failedCount === 0) {
+          try {
+            localStorage.setItem(`${DEVICE_MERGE_DONE_PREFIX}${uid}`, new Date().toISOString());
+          } catch {
+            // Ignore storage errors
+          }
         }
         setLastMergeSummary(result.summary);
         setLastCloudSyncAt(new Date().toISOString());
@@ -5170,7 +5202,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
     const timer = window.setTimeout(() => {
       void syncAndMergeAllData({ manual: false });
-    }, 1200);
+    }, 250);
     return () => window.clearTimeout(timer);
   }, [user, shopProfile?.ownerId, syncAndMergeAllData]);
 

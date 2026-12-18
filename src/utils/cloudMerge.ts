@@ -1,5 +1,6 @@
 import {
   collection,
+  disableNetwork,
   doc,
   getDoc,
   getDocFromCache,
@@ -10,6 +11,7 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
   writeBatch,
   type Firestore,
@@ -65,9 +67,26 @@ export interface CloudMergeResult {
   importedCount: number;
   upgradedCount: number;
   skippedCount: number;
+  failedCount: number;
   profileMigrated: boolean;
   secondaryDbReachable: boolean;
   summary: string;
+}
+
+export function countSnapshotRecords(snap: MergeableCollectionsSnapshot | null | undefined): number {
+  if (!snap) return 0;
+  return (
+    (snap.inventory?.length || 0) +
+    (snap.sales?.length || 0) +
+    (snap.chargingTickets?.length || 0) +
+    (snap.returns?.length || 0) +
+    (snap.tehzabSales?.length || 0) +
+    (snap.terminalSales?.length || 0) +
+    (snap.expenses?.length || 0) +
+    (snap.warrantyClaims?.length || 0) +
+    (snap.barcodeItems?.length || 0) +
+    (snap.combinedBills?.length || 0)
+  );
 }
 
 function getTimestampMillis(val: unknown): number {
@@ -119,7 +138,8 @@ async function fetchCollectionPreferServer<T extends { id: string }>(
   uid: string,
   subcollection: string
 ): Promise<T[]> {
-  const q = query(collection(targetDb, `shops/${uid}/${subcollection}`), where('ownerId', '==', uid));
+  const path = `shops/${uid}/${subcollection}`;
+  const q = query(collection(targetDb, path), where('ownerId', '==', uid));
   try {
     const snap = await getDocsFromServer(q);
     return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T);
@@ -134,10 +154,49 @@ async function fetchCollectionPreferServer<T extends { id: string }>(
   }
 }
 
+async function fetchCollectionCacheOnly<T extends { id: string }>(
+  targetDb: Firestore,
+  uid: string,
+  subcollection: string
+): Promise<T[]> {
+  const path = `shops/${uid}/${subcollection}`;
+  const byId = new Map<string, T>();
+  const addDocs = (docs: Array<{ id: string; data: () => Record<string, unknown> }>) => {
+    for (const d of docs) {
+      const raw = d.data() || {};
+      const rowOwner = typeof raw.ownerId === 'string' ? raw.ownerId : '';
+      if (rowOwner && rowOwner !== uid) continue;
+      if (!byId.has(d.id)) {
+        byId.set(d.id, { id: d.id, ...raw } as T);
+      }
+    }
+  };
+  try {
+    const unfiltered = await getDocsFromCache(collection(targetDb, path));
+    addDocs(unfiltered.docs as Array<{ id: string; data: () => Record<string, unknown> }>);
+  } catch {
+    // Try filtered cache query next
+  }
+  try {
+    const filtered = await getDocsFromCache(
+      query(collection(targetDb, path), where('ownerId', '==', uid))
+    );
+    addDocs(filtered.docs as Array<{ id: string; data: () => Record<string, unknown> }>);
+  } catch {
+    // No cached docs for this subcollection
+  }
+  return Array.from(byId.values());
+}
+
 async function fetchAllCollectionsFromDb(
   targetDb: Firestore,
-  uid: string
+  uid: string,
+  cacheOnly = false
 ): Promise<MergeableCollectionsSnapshot> {
+  if (cacheOnly) {
+    await disableNetwork(targetDb).catch(() => {});
+  }
+  const reader = cacheOnly ? fetchCollectionCacheOnly : fetchCollectionPreferServer;
   const [
     inventory,
     sales,
@@ -150,38 +209,49 @@ async function fetchAllCollectionsFromDb(
     barcodeItems,
     combinedBills,
   ] = await Promise.all([
-    fetchCollectionPreferServer<InventoryItem>(targetDb, uid, 'inventory'),
-    fetchCollectionPreferServer<BatterySale>(targetDb, uid, 'sales'),
-    fetchCollectionPreferServer<ChargingTicket>(targetDb, uid, 'charging'),
-    fetchCollectionPreferServer<BatteryReturn>(targetDb, uid, 'returns'),
-    fetchCollectionPreferServer<TehzabSale>(targetDb, uid, 'tehzabSales'),
-    fetchCollectionPreferServer<TerminalSale>(targetDb, uid, 'terminalSales'),
-    fetchCollectionPreferServer<ShopExpense>(targetDb, uid, 'expenses'),
-    fetchCollectionPreferServer<WarrantyClaim>(targetDb, uid, 'warrantyClaims'),
-    fetchCollectionPreferServer<ShopBarcodeItem>(targetDb, uid, 'barcodeItems'),
-    fetchCollectionPreferServer<CombinedBill>(targetDb, uid, 'combinedBills'),
+    reader<InventoryItem>(targetDb, uid, 'inventory'),
+    reader<BatterySale>(targetDb, uid, 'sales'),
+    reader<ChargingTicket>(targetDb, uid, 'charging'),
+    reader<BatteryReturn>(targetDb, uid, 'returns'),
+    reader<TehzabSale>(targetDb, uid, 'tehzabSales'),
+    reader<TerminalSale>(targetDb, uid, 'terminalSales'),
+    reader<ShopExpense>(targetDb, uid, 'expenses'),
+    reader<WarrantyClaim>(targetDb, uid, 'warrantyClaims'),
+    reader<ShopBarcodeItem>(targetDb, uid, 'barcodeItems'),
+    reader<CombinedBill>(targetDb, uid, 'combinedBills'),
   ]);
 
   let shopProfile: ShopProfile | null = null;
-  try {
-    const profSnap = await getDocFromServer(doc(targetDb, 'shops', uid));
-    if (profSnap.exists()) {
-      shopProfile = profSnap.data() as ShopProfile;
-    }
-  } catch {
+  if (cacheOnly) {
     try {
       const cachedProf = await getDocFromCache(doc(targetDb, 'shops', uid));
       if (cachedProf.exists()) {
         shopProfile = cachedProf.data() as ShopProfile;
       }
     } catch {
+      // Ignore cache miss on secondary DB
+    }
+  } else {
+    try {
+      const profSnap = await getDocFromServer(doc(targetDb, 'shops', uid));
+      if (profSnap.exists()) {
+        shopProfile = profSnap.data() as ShopProfile;
+      }
+    } catch {
       try {
-        const profSnap = await getDoc(doc(targetDb, 'shops', uid));
-        if (profSnap.exists()) {
-          shopProfile = profSnap.data() as ShopProfile;
+        const cachedProf = await getDocFromCache(doc(targetDb, 'shops', uid));
+        if (cachedProf.exists()) {
+          shopProfile = cachedProf.data() as ShopProfile;
         }
       } catch {
-        // Ignore profile read failures on secondary database
+        try {
+          const profSnap = await getDoc(doc(targetDb, 'shops', uid));
+          if (profSnap.exists()) {
+            shopProfile = profSnap.data() as ShopProfile;
+          }
+        } catch {
+          // Ignore profile read failures
+        }
       }
     }
   }
@@ -206,16 +276,12 @@ export async function probeSecondaryShopProfile(
   uid: string
 ): Promise<ShopProfile | null> {
   if (!secondaryDb) return null;
+  await disableNetwork(secondaryDb).catch(() => {});
   try {
-    const snap = await getDocFromServer(doc(secondaryDb, 'shops', uid));
-    if (snap.exists()) return snap.data() as ShopProfile;
+    const cached = await getDocFromCache(doc(secondaryDb, 'shops', uid));
+    if (cached.exists()) return cached.data() as ShopProfile;
   } catch {
-    try {
-      const cached = await getDocFromCache(doc(secondaryDb, 'shops', uid));
-      if (cached.exists()) return cached.data() as ShopProfile;
-    } catch {
-      return null;
-    }
+    return null;
   }
   return null;
 }
@@ -270,15 +336,15 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
 }): Promise<CloudMergeResult> {
   const { uid, primaryDb, secondaryDb, fallbackEmail, fallbackUsername, localSnapshots } = params;
 
-  const primaryData = await fetchAllCollectionsFromDb(primaryDb, uid);
+  const primaryData = await fetchAllCollectionsFromDb(primaryDb, uid, false);
   const sources: MergeableCollectionsSnapshot[] = [];
   let secondaryDbReachable = false;
 
   if (secondaryDb) {
     try {
-      const secondaryData = await fetchAllCollectionsFromDb(secondaryDb, uid);
+      const secondaryCachedData = await fetchAllCollectionsFromDb(secondaryDb, uid, true);
       secondaryDbReachable = true;
-      sources.push(secondaryData);
+      sources.push(secondaryCachedData);
     } catch {
       secondaryDbReachable = false;
     }
@@ -292,7 +358,7 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
   let profileMigrated = false;
   if (!primaryData.shopProfile) {
     const sourceProfile =
-      sources.map((s) => s.shopProfile).find((p): p is ShopProfile => Boolean(p && p.ownerId === uid)) ||
+      sources.map((s) => s.shopProfile).find((p): p is ShopProfile => Boolean(p && (!p.ownerId || p.ownerId === uid))) ||
       null;
     if (sourceProfile) {
       await setDoc(
@@ -306,6 +372,7 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
         importedCount: 0,
         upgradedCount: 0,
         skippedCount: 0,
+        failedCount: 0,
         profileMigrated: false,
         secondaryDbReachable,
         summary: 'No shop profile found to initialize merge.',
@@ -501,7 +568,20 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
         : [];
       const mergedBatteryStates =
         chg.batteryStates && typeof chg.batteryStates === 'object'
-          ? chg.batteryStates
+          ? Object.fromEntries(
+              Object.entries(chg.batteryStates)
+                .slice(0, 20)
+                .filter(([, st]) => st && typeof st === 'object')
+                .map(([bid, st]) => [
+                  sanitizeId(bid) || bid.slice(0, 40),
+                  {
+                    handoverStatus:
+                      st.handoverStatus === 'received' ? ('received' as const) : ('pending' as const),
+                    paymentStatus: st.paymentStatus === 'paid' ? ('paid' as const) : ('pending' as const),
+                    deliveredDate: sanitizeText(st.deliveredDate || '', 30),
+                  },
+                ])
+            )
           : mergedBatteries.length > 0
             ? Object.fromEntries(
                 mergedBatteries.map((b, idx) => [
@@ -733,7 +813,7 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
       }
       seenCombinedIds.add(cleanId);
       if (rKey) seenCombinedReceipts.add(rKey);
-      const safeItems = cb.items.slice(0, 50).map((it) => ({
+      const safeItems = cb.items.slice(0, 30).map((it) => ({
         barcodeCode: sanitizeText(it.barcodeCode || '', FIELD_LIMITS.barcodeCode),
         category: validCats.includes(it.category) ? it.category : 'selling',
         label: sanitizeText(it.label || 'Item', FIELD_LIMITS.barcodeLabel) || 'Item',
@@ -815,50 +895,93 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
     }
   }
 
-  const CHUNK_SIZE = 350;
-  for (let i = 0; i < createOps.length; i += CHUNK_SIZE) {
-    const batch = writeBatch(primaryDb);
-    for (const op of createOps.slice(i, i + CHUNK_SIZE)) {
-      batch.set(doc(primaryDb, op.refPath, op.id), op.data);
+  let succeededCreateOps = 0;
+  let succeededClaimOps = 0;
+  let succeededUpgrades = 0;
+  let failedCount = 0;
+
+  const commitWriteChunks = async (ops: { refPath: string; id: string; data: Record<string, unknown> }[]) => {
+    const CHUNK_SIZE = 100;
+    let okCount = 0;
+    for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+      const slice = ops.slice(i, i + CHUNK_SIZE);
+      try {
+        const batch = writeBatch(primaryDb);
+        for (const op of slice) {
+          batch.set(doc(primaryDb, op.refPath, op.id), op.data);
+        }
+        await batch.commit();
+        okCount += slice.length;
+      } catch {
+        // Fallback per-doc so 1 malformed legacy record never aborts valid documents
+        for (const op of slice) {
+          try {
+            await setDoc(doc(primaryDb, op.refPath, op.id), op.data);
+            okCount += 1;
+          } catch (singleErr) {
+            failedCount += 1;
+            console.warn(`Skipped invalid legacy doc during merge (${op.refPath}/${op.id}):`, singleErr);
+          }
+        }
+      }
     }
-    await batch.commit();
+    return okCount;
+  };
+
+  succeededCreateOps = await commitWriteChunks(createOps);
+  succeededClaimOps = await commitWriteChunks(claimCreateOps);
+
+  for (let i = 0; i < chargingUpgrades.length; i += 100) {
+    const slice = chargingUpgrades.slice(i, i + 100);
+    try {
+      const batch = writeBatch(primaryDb);
+      for (const upd of slice) {
+        batch.update(doc(primaryDb, `shops/${uid}/charging`, upd.id), {
+          status: upd.status,
+          paymentStatus: 'paid',
+          deliveredDate: upd.deliveredDate,
+          batteryStates: upd.batteryStates,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      succeededUpgrades += slice.length;
+    } catch {
+      for (const upd of slice) {
+        try {
+          await updateDoc(doc(primaryDb, `shops/${uid}/charging`, upd.id), {
+            status: upd.status,
+            paymentStatus: 'paid',
+            deliveredDate: upd.deliveredDate,
+            batteryStates: upd.batteryStates,
+            updatedAt: serverTimestamp(),
+          });
+          succeededUpgrades += 1;
+        } catch {
+          failedCount += 1;
+        }
+      }
+    }
   }
 
-  for (let i = 0; i < claimCreateOps.length; i += CHUNK_SIZE) {
-    const batch = writeBatch(primaryDb);
-    for (const op of claimCreateOps.slice(i, i + CHUNK_SIZE)) {
-      batch.set(doc(primaryDb, op.refPath, op.id), op.data);
-    }
-    await batch.commit();
-  }
-
-  for (let i = 0; i < chargingUpgrades.length; i += CHUNK_SIZE) {
-    const batch = writeBatch(primaryDb);
-    for (const upd of chargingUpgrades.slice(i, i + CHUNK_SIZE)) {
-      batch.update(doc(primaryDb, `shops/${uid}/charging`, upd.id), {
-        status: upd.status,
-        paymentStatus: 'paid',
-        deliveredDate: upd.deliveredDate,
-        batteryStates: upd.batteryStates,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
-  }
-
-  const importedCount = createOps.length + claimCreateOps.length;
-  const upgradedCount = chargingUpgrades.length;
+  const importedCount = succeededCreateOps + succeededClaimOps;
+  const upgradedCount = succeededUpgrades;
   const summary =
     importedCount === 0 && upgradedCount === 0 && !profileMigrated
-      ? `All cloud & device records are already in sync (${skippedCount} verified).`
+      ? failedCount > 0
+        ? `Merge finished with ${failedCount} skipped/rejected item(s) and ${skippedCount} already synced.`
+        : `All cloud & device records are already in sync (${skippedCount} verified).`
       : `Merged ${importedCount} missing record(s)${
           upgradedCount > 0 ? `, updated ${upgradedCount} handover status(es)` : ''
-        }${profileMigrated ? ' + restored Shop Profile' : ''} safely without altering existing data.`;
+        }${profileMigrated ? ' + restored Shop Profile' : ''}${
+          failedCount > 0 ? ` (${failedCount} skipped)` : ''
+        } safely without altering existing data.`;
 
   return {
     importedCount,
     upgradedCount,
     skippedCount,
+    failedCount,
     profileMigrated,
     secondaryDbReachable,
     summary,
