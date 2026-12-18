@@ -81,10 +81,15 @@ export default defineConfig(() => {
                 },
               },
             },
+            {
+              urlPattern:
+                /^https:\/\/(?:firestore\.googleapis\.com|firebase\.googleapis\.com|identitytoolkit\.googleapis\.com|securetoken\.googleapis\.com|apis\.google\.com|www\.googleapis\.com|.*\.firebaseio\.com|.*\.cloudfunctions\.net)\/.*/i,
+              handler: 'NetworkOnly',
+            },
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
         },
       }),

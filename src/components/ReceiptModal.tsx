@@ -908,6 +908,8 @@ export function ReceiptModal() {
     return () => cancelAnimationFrame(raf);
   }, [whatsappOpen, liveReceipt, shopProfile]);
 
+  const liveReceiptNo = liveReceipt ? getReceiptNumber(liveReceipt) : '';
+
   const normalizedWaPhone = useMemo(
     () => normalizeWhatsAppPhone(whatsappPhone),
     [whatsappPhone]
@@ -1261,7 +1263,6 @@ export function ReceiptModal() {
   }, [chargingTicketId]);
 
   if (!liveReceipt || !shopProfile) return null;
-  const liveReceiptNo = getReceiptNumber(liveReceipt);
 
   const chargingHandover =
     liveReceipt.kind === 'charging' ? getChargingHandoverSummary(liveReceipt.data) : null;

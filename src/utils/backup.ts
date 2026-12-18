@@ -474,6 +474,19 @@ export function saveRollingRecoverySnapshot(uid: string, snapshot: object): void
   }
 }
 
+export function getRollingRecoverySnapshotData<T = unknown>(uid: string): T | null {
+  try {
+    const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '');
+    const raw = localStorage.getItem(`${ROLLING_SNAPSHOT_PREFIX}${safeUid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { uid?: string; data?: T };
+    if (!parsed || (parsed.uid && parsed.uid !== uid) || !parsed.data) return null;
+    return parsed.data;
+  } catch {
+    return null;
+  }
+}
+
 export function getRollingRecoverySnapshotMeta(uid: string): { savedAt: string } | null {
   try {
     const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '');

@@ -385,3 +385,72 @@ test('reverting a delivered battery cannot change payment or amount', async () =
     updatedAt: serverTimestamp(),
   }));
 });
+
+test('owner can undo combined-bill delivered ticket without pre-existing batteryStates', async () => {
+  const ticketId = 'chg_combined_delivered_undo';
+  const database = testEnvironment.authenticatedContext('ownerA', {
+    email_verified: true,
+  }).firestore();
+
+  await testEnvironment.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), `shops/ownerA/charging/${ticketId}`), {
+      ownerId: 'ownerA',
+      receiptNo: 'CHG-20250101-9999',
+      dropDate: '2025-01-01',
+      customerName: 'Combined Customer',
+      mobileNumber: '',
+      batteryName: 'Two Battery Bill',
+      voltage: '12V',
+      batteries: [
+        { id: 'bat_a', batteryName: 'Battery A', voltage: '12V', serialNumber: '', amount: 200 },
+        { id: 'bat_b', batteryName: 'Battery B', voltage: '12V', serialNumber: '', amount: 200 },
+      ],
+      batteryStates: {
+        bat_a: { handoverStatus: 'pending', paymentStatus: 'paid', deliveredDate: '' },
+        bat_b: { handoverStatus: 'pending', paymentStatus: 'paid', deliveredDate: '' },
+      },
+      amount: 400,
+      paymentStatus: 'paid',
+      status: 'delivered',
+      deliveredDate: '2025-01-02',
+      notes: '',
+      createdAt: Timestamp.fromDate(timestamp),
+      updatedAt: Timestamp.fromDate(timestamp),
+    });
+  });
+
+  const ticketRef = doc(database, `shops/ownerA/charging/${ticketId}`);
+  await assertSucceeds(updateDoc(ticketRef, {
+    batteryStates: {
+      bat_a: { handoverStatus: 'pending', paymentStatus: 'paid', deliveredDate: '' },
+      bat_b: { handoverStatus: 'pending', paymentStatus: 'paid', deliveredDate: '' },
+    },
+    status: 'charging',
+    deliveredDate: '',
+    updatedAt: serverTimestamp(),
+  }));
+});
+
+test('owner can create delivered charging ticket directly for backup restore & cloud merge', async () => {
+  const ticketId = 'chg_merge_delivered';
+  const database = testEnvironment.authenticatedContext('ownerA', {
+    email_verified: true,
+  }).firestore();
+
+  await assertSucceeds(setDoc(doc(database, `shops/ownerA/charging/${ticketId}`), {
+    ownerId: 'ownerA',
+    receiptNo: 'CHG-20250101-8888',
+    dropDate: '2025-01-01',
+    customerName: 'Legacy Customer',
+    mobileNumber: '',
+    batteryName: 'Osaka 150',
+    voltage: '150 Ah',
+    amount: 500,
+    paymentStatus: 'paid',
+    status: 'delivered',
+    deliveredDate: '2025-01-03',
+    notes: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+});

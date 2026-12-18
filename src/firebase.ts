@@ -1,4 +1,4 @@
-import { initializeApp } from 'firebase/app';
+import { getApp, getApps, initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
   clearIndexedDbPersistence,
@@ -17,10 +17,20 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
-const app = initializeApp(firebaseConfig);
+const configuredDatabaseId = (
+  firebaseConfig as { firestoreDatabaseId?: string }
+).firestoreDatabaseId?.trim();
 
-function createFirestoreClient(): Firestore {
-  const databaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+export const PRIMARY_FIRESTORE_DATABASE_ID = configuredDatabaseId || '(default)';
+export const LEGACY_FIRESTORE_DATABASE_ID =
+  PRIMARY_FIRESTORE_DATABASE_ID === '(default)'
+    ? 'ai-studio-allmakkah-e740ef1e-f1ea-4d0d-a01f-ba8330a7ec04'
+    : '(default)';
+
+const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+
+function createFirestoreClientForDatabase(databaseId?: string): Firestore {
+  const normalizedId = databaseId && databaseId !== '(default)' ? databaseId : undefined;
 
   // Use native XHR transport (useFetchStreams: false) + auto long-polling + persistent multi-tab cache.
   // Disabling Fetch streams prevents @firebase/webchannel-wrapper from throwing unhandled
@@ -33,8 +43,8 @@ function createFirestoreClient(): Firestore {
         tabManager: persistentMultipleTabManager(),
       }),
     } as FirestoreSettings;
-    return databaseId
-      ? initializeFirestore(app, persistentSettings, databaseId)
+    return normalizedId
+      ? initializeFirestore(app, persistentSettings, normalizedId)
       : initializeFirestore(app, persistentSettings);
   } catch {
     try {
@@ -43,16 +53,31 @@ function createFirestoreClient(): Firestore {
         useFetchStreams: false,
         localCache: memoryLocalCache(),
       } as FirestoreSettings;
-      return databaseId
-        ? initializeFirestore(app, memorySettings, databaseId)
+      return normalizedId
+        ? initializeFirestore(app, memorySettings, normalizedId)
         : initializeFirestore(app, memorySettings);
     } catch {
-      return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+      return normalizedId ? getFirestore(app, normalizedId) : getFirestore(app);
     }
   }
 }
 
-export const db = createFirestoreClient();
+export const db = createFirestoreClientForDatabase(PRIMARY_FIRESTORE_DATABASE_ID);
+
+let secondaryDbInstance: Firestore | null = null;
+export function getSecondaryFirestoreDb(): Firestore | null {
+  if (!LEGACY_FIRESTORE_DATABASE_ID || LEGACY_FIRESTORE_DATABASE_ID === PRIMARY_FIRESTORE_DATABASE_ID) {
+    return null;
+  }
+  if (!secondaryDbInstance) {
+    try {
+      secondaryDbInstance = createFirestoreClientForDatabase(LEGACY_FIRESTORE_DATABASE_ID);
+    } catch {
+      return null;
+    }
+  }
+  return secondaryDbInstance;
+}
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });

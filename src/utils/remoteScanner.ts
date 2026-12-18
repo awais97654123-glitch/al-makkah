@@ -12,7 +12,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { auth, db } from '../firebase';
+import { auth, db, PRIMARY_FIRESTORE_DATABASE_ID } from '../firebase';
 
 export interface RemotePairParams {
   sessionId: string;
@@ -112,9 +112,9 @@ function getFirebaseErrorCode(err: unknown): string {
 function formatRemoteSessionError(err: unknown): Error {
   const code = getFirebaseErrorCode(err);
   const raw = err instanceof Error ? err.message : String(err || '');
-  if (/database.*\(default\).*not found/i.test(raw)) {
+  if (/database.*not found/i.test(raw)) {
     return new Error(
-      'Firebase Firestore is not initialized. Create the "(default)" Firestore database for this app, then tap Retry QR.'
+      `Firebase Firestore database "${PRIMARY_FIRESTORE_DATABASE_ID}" is not initialized or unreachable. Verify Firestore setup in Firebase Console, then tap Retry QR.`
     );
   }
   if (code.includes('permission-denied') || /missing or insufficient permissions/i.test(raw)) {

@@ -30,6 +30,7 @@ import {
   ClipboardCheck,
   Cable,
   Wallet,
+  RefreshCw,
 } from 'lucide-react';
 import { useActivityLogs, useShop, useToasts } from '../context/ShopContext';
 import type { NavPage, ShopActivityLog } from '../types/pos';
@@ -511,7 +512,10 @@ export const Layout = React.memo(function Layout({
     warrantyClaims,
     firestoreSyncStatus,
     firestoreSyncError,
+    cloudDatabaseId,
+    mergeInProgress,
     retryFirestoreSync,
+    syncAndMergeAllData,
     logout,
   } = useShop();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -916,6 +920,31 @@ export const Layout = React.memo(function Layout({
                         </button>
                       );
                     })}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mergeInProgress}
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        void retryFirestoreSync();
+                        void syncAndMergeAllData({ manual: true });
+                      }}
+                      className="w-full flex items-start gap-2.5 px-2.5 py-2 rounded-xl text-left hover:bg-blue-50/70 disabled:opacity-60 transition-colors cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-4 h-4 shrink-0 mt-0.5 text-blue-700 ${
+                          mergeInProgress ? 'animate-spin' : ''
+                        }`}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <span className="block text-xs font-semibold text-slate-900">
+                          {mergeInProgress ? 'Merging Cloud Data...' : 'Sync & Merge Cloud Data'}
+                        </span>
+                        <span className="block text-[10px] font-mono-num text-slate-500 truncate">
+                          DB: {cloudDatabaseId}
+                        </span>
+                      </div>
+                    </button>
                   </div>
 
                   {/* Sign Out */}
@@ -1089,6 +1118,19 @@ export const Layout = React.memo(function Layout({
               {displayEmail && (
                 <p className="text-[11px] text-slate-500 truncate mb-3">{displayEmail}</p>
               )}
+              <button
+                type="button"
+                disabled={mergeInProgress}
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  void retryFirestoreSync();
+                  void syncAndMergeAllData({ manual: true });
+                }}
+                className="w-full min-h-[40px] mb-2 flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-60 rounded-xl transition-colors cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${mergeInProgress ? 'animate-spin' : ''}`} />
+                {mergeInProgress ? 'Merging...' : 'Sync & Merge Devices'}
+              </button>
               <button
                 type="button"
                 onClick={() => {

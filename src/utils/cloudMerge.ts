@@ -1,0 +1,852 @@
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocFromServer,
+  getDocs,
+  getDocsFromServer,
+  query,
+  serverTimestamp,
+  setDoc,
+  where,
+  writeBatch,
+  type Firestore,
+} from 'firebase/firestore';
+import type {
+  BatteryReturn,
+  BatterySale,
+  ChargingBatteryItem,
+  ChargingTicket,
+  CombinedBill,
+  InventoryItem,
+  PaymentStatus,
+  ReturnTypeOption,
+  ShopBarcodeCategory,
+  ShopBarcodeItem,
+  ShopExpense,
+  ShopProfile,
+  TehzabProductType,
+  TehzabSale,
+  TerminalSale,
+  WarrantyClaim,
+  WarrantyClaimAction,
+} from '../types/pos';
+import { resolveChargingBatteries } from './charging';
+import {
+  FIELD_LIMITS,
+  clampNumber,
+  ensureValidDate,
+  generateDocId,
+  generateReceiptNo,
+  getTerminalReceiptNo,
+  getTodayDateString,
+  sanitizeBarcodeCode,
+  sanitizeId,
+  sanitizeText,
+} from './validation';
+
+export interface MergeableCollectionsSnapshot {
+  shopProfile?: ShopProfile | null;
+  inventory?: InventoryItem[];
+  sales?: BatterySale[];
+  chargingTickets?: ChargingTicket[];
+  returns?: BatteryReturn[];
+  tehzabSales?: TehzabSale[];
+  terminalSales?: TerminalSale[];
+  expenses?: ShopExpense[];
+  warrantyClaims?: WarrantyClaim[];
+  barcodeItems?: ShopBarcodeItem[];
+  combinedBills?: CombinedBill[];
+}
+
+export interface CloudMergeResult {
+  importedCount: number;
+  upgradedCount: number;
+  skippedCount: number;
+  profileMigrated: boolean;
+  secondaryDbReachable: boolean;
+  summary: string;
+}
+
+function getTimestampMillis(val: unknown): number {
+  if (!val || typeof val !== 'object') return 0;
+  const maybeTs = val as { toMillis?: () => number; seconds?: number; nanoseconds?: number };
+  if (typeof maybeTs.toMillis === 'function') {
+    try {
+      return maybeTs.toMillis();
+    } catch {
+      return 0;
+    }
+  }
+  if (typeof maybeTs.seconds === 'number') {
+    return maybeTs.seconds * 1000 + Math.round((maybeTs.nanoseconds || 0) / 1e6);
+  }
+  return 0;
+}
+
+function safeReceiptKey(value: string | undefined): string {
+  return (value || '').trim().toLowerCase();
+}
+
+function buildValidReceiptNo(raw: string | undefined, prefix: 'POS' | 'AMB' | 'CHG' | 'RET' | 'TZB' | 'WRN'): string {
+  const sanitized = sanitizeId(raw || '', FIELD_LIMITS.receiptNo);
+  if (sanitized && /^[a-zA-Z0-9_-]{1,40}$/.test(sanitized)) return sanitized;
+  return generateReceiptNo(prefix);
+}
+
+function buildPaymentSplitFields(rec: {
+  paidCash?: number;
+  paidBank?: number;
+  paidScrap?: number;
+}): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (typeof rec.paidCash === 'number' && Number.isFinite(rec.paidCash) && rec.paidCash >= 0) {
+    out.paidCash = clampNumber(rec.paidCash, 0, 100000000);
+  }
+  if (typeof rec.paidBank === 'number' && Number.isFinite(rec.paidBank) && rec.paidBank >= 0) {
+    out.paidBank = clampNumber(rec.paidBank, 0, 100000000);
+  }
+  if (typeof rec.paidScrap === 'number' && Number.isFinite(rec.paidScrap) && rec.paidScrap >= 0) {
+    out.paidScrap = clampNumber(rec.paidScrap, 0, 100000000);
+  }
+  return out;
+}
+
+async function fetchCollectionPreferServer<T extends { id: string }>(
+  targetDb: Firestore,
+  uid: string,
+  subcollection: string
+): Promise<T[]> {
+  const q = query(collection(targetDb, `shops/${uid}/${subcollection}`), where('ownerId', '==', uid));
+  try {
+    const snap = await getDocsFromServer(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T);
+  } catch {
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T);
+  }
+}
+
+async function fetchAllCollectionsFromDb(
+  targetDb: Firestore,
+  uid: string
+): Promise<MergeableCollectionsSnapshot> {
+  const [
+    inventory,
+    sales,
+    chargingTickets,
+    returns,
+    tehzabSales,
+    terminalSales,
+    expenses,
+    warrantyClaims,
+    barcodeItems,
+    combinedBills,
+  ] = await Promise.all([
+    fetchCollectionPreferServer<InventoryItem>(targetDb, uid, 'inventory'),
+    fetchCollectionPreferServer<BatterySale>(targetDb, uid, 'sales'),
+    fetchCollectionPreferServer<ChargingTicket>(targetDb, uid, 'charging'),
+    fetchCollectionPreferServer<BatteryReturn>(targetDb, uid, 'returns'),
+    fetchCollectionPreferServer<TehzabSale>(targetDb, uid, 'tehzabSales'),
+    fetchCollectionPreferServer<TerminalSale>(targetDb, uid, 'terminalSales'),
+    fetchCollectionPreferServer<ShopExpense>(targetDb, uid, 'expenses'),
+    fetchCollectionPreferServer<WarrantyClaim>(targetDb, uid, 'warrantyClaims'),
+    fetchCollectionPreferServer<ShopBarcodeItem>(targetDb, uid, 'barcodeItems'),
+    fetchCollectionPreferServer<CombinedBill>(targetDb, uid, 'combinedBills'),
+  ]);
+
+  let shopProfile: ShopProfile | null = null;
+  try {
+    const profSnap = await getDocFromServer(doc(targetDb, 'shops', uid));
+    if (profSnap.exists()) {
+      shopProfile = profSnap.data() as ShopProfile;
+    }
+  } catch {
+    try {
+      const cachedProf = await getDoc(doc(targetDb, 'shops', uid));
+      if (cachedProf.exists()) {
+        shopProfile = cachedProf.data() as ShopProfile;
+      }
+    } catch {
+      // Ignore profile read failures on secondary database
+    }
+  }
+
+  return {
+    shopProfile,
+    inventory,
+    sales,
+    chargingTickets,
+    returns,
+    tehzabSales,
+    terminalSales,
+    expenses,
+    warrantyClaims,
+    barcodeItems,
+    combinedBills,
+  };
+}
+
+export async function probeSecondaryShopProfile(
+  secondaryDb: Firestore | null,
+  uid: string
+): Promise<ShopProfile | null> {
+  if (!secondaryDb) return null;
+  try {
+    const snap = await getDocFromServer(doc(secondaryDb, 'shops', uid));
+    if (snap.exists()) return snap.data() as ShopProfile;
+  } catch {
+    try {
+      const cached = await getDoc(doc(secondaryDb, 'shops', uid));
+      if (cached.exists()) return cached.data() as ShopProfile;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function buildSafeProfilePayload(
+  uid: string,
+  profile: Partial<ShopProfile>,
+  fallbackEmail: string,
+  fallbackUsername: string
+): Record<string, unknown> {
+  const email = sanitizeText(profile.email || fallbackEmail || 'owner@almakkabattery.com', FIELD_LIMITS.email);
+  return {
+    ownerId: uid,
+    shopName: sanitizeText(profile.shopName || 'Al Makka Battery', FIELD_LIMITS.shopName) || 'Al Makka Battery',
+    username: sanitizeText(profile.username || fallbackUsername || 'Shop Owner', FIELD_LIMITS.username) || 'Shop Owner',
+    email: email.length >= 3 ? email : 'owner@almakkabattery.com',
+    phone: sanitizeText(profile.phone || '', FIELD_LIMITS.phone),
+    ...(profile.mobileNumber ? { mobileNumber: sanitizeText(profile.mobileNumber, FIELD_LIMITS.mobileNumber) } : {}),
+    ...(profile.shopEmail ? { shopEmail: sanitizeText(profile.shopEmail, FIELD_LIMITS.email) } : {}),
+    ...(profile.proprietorName ? { proprietorName: sanitizeText(profile.proprietorName, FIELD_LIMITS.proprietorName) } : {}),
+    ...(profile.servedBy ? { servedBy: sanitizeText(profile.servedBy, FIELD_LIMITS.servedBy) } : {}),
+    address: sanitizeText(profile.address || '', FIELD_LIMITS.address),
+    currency: sanitizeText(profile.currency || 'Rs.', FIELD_LIMITS.currency) || 'Rs.',
+    receiptFooter:
+      sanitizeText(
+        profile.receiptFooter ||
+          'We have no other branch. New and second-hand battery & solar system repair work is done satisfactorily. Solar system installation is available.',
+        FIELD_LIMITS.receiptFooter
+      ) || 'Thank you for your business!',
+    defaultTehzabRatePerLiter: clampNumber(
+      Number(profile.defaultTehzabRatePerLiter) || 120,
+      0,
+      1000000
+    ),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+/**
+ * Safely merges records from Secondary Firestore DB (e.g., `(default)` vs named DB)
+ * and device-local caches/snapshots into the authoritative Primary Firestore DB
+ * without overwriting or corrupting existing cloud data.
+ */
+export async function mergeAllSourcesIntoPrimaryCloud(params: {
+  uid: string;
+  primaryDb: Firestore;
+  secondaryDb: Firestore | null;
+  fallbackEmail: string;
+  fallbackUsername: string;
+  localSnapshots: MergeableCollectionsSnapshot[];
+}): Promise<CloudMergeResult> {
+  const { uid, primaryDb, secondaryDb, fallbackEmail, fallbackUsername, localSnapshots } = params;
+
+  const primaryData = await fetchAllCollectionsFromDb(primaryDb, uid);
+  const sources: MergeableCollectionsSnapshot[] = [];
+  let secondaryDbReachable = false;
+
+  if (secondaryDb) {
+    try {
+      const secondaryData = await fetchAllCollectionsFromDb(secondaryDb, uid);
+      secondaryDbReachable = true;
+      sources.push(secondaryData);
+    } catch {
+      secondaryDbReachable = false;
+    }
+  }
+
+  for (const snap of localSnapshots) {
+    if (snap) sources.push(snap);
+  }
+
+  // Ensure parent shop document exists on Primary before any subcollection writes (required by isShopOwner rule)
+  let profileMigrated = false;
+  if (!primaryData.shopProfile) {
+    const sourceProfile =
+      sources.map((s) => s.shopProfile).find((p): p is ShopProfile => Boolean(p && p.ownerId === uid)) ||
+      null;
+    if (sourceProfile) {
+      await setDoc(
+        doc(primaryDb, 'shops', uid),
+        buildSafeProfilePayload(uid, sourceProfile, fallbackEmail, fallbackUsername)
+      );
+      profileMigrated = true;
+    } else {
+      // Cannot merge subcollections if no shop profile exists anywhere for this account
+      return {
+        importedCount: 0,
+        upgradedCount: 0,
+        skippedCount: 0,
+        profileMigrated: false,
+        secondaryDbReachable,
+        summary: 'No shop profile found to initialize merge.',
+      };
+    }
+  }
+
+  const seenInvIds = new Set((primaryData.inventory || []).map((i) => i.id));
+  const seenSaleIds = new Set((primaryData.sales || []).map((s) => s.id));
+  const seenSaleReceipts = new Set((primaryData.sales || []).map((s) => safeReceiptKey(s.receiptNo)).filter(Boolean));
+  const seenChgById = new Map((primaryData.chargingTickets || []).map((c) => [c.id, c]));
+  const seenChgReceipts = new Set(
+    (primaryData.chargingTickets || []).map((c) => safeReceiptKey(c.receiptNo)).filter(Boolean)
+  );
+  const seenRetIds = new Set((primaryData.returns || []).map((r) => r.id));
+  const seenRetReceipts = new Set(
+    (primaryData.returns || []).map((r) => safeReceiptKey(r.receiptNo)).filter(Boolean)
+  );
+  const seenTzbIds = new Set((primaryData.tehzabSales || []).map((t) => t.id));
+  const seenTzbReceipts = new Set(
+    (primaryData.tehzabSales || []).map((t) => safeReceiptKey(t.receiptNo)).filter(Boolean)
+  );
+  const seenTermIds = new Set((primaryData.terminalSales || []).map((t) => t.id));
+  const seenExpIds = new Set((primaryData.expenses || []).map((e) => e.id));
+  const seenBarcodeIds = new Set((primaryData.barcodeItems || []).map((b) => b.id));
+  const seenBarcodeCodes = new Set(
+    (primaryData.barcodeItems || []).map((b) => (b.code || '').trim().toUpperCase()).filter(Boolean)
+  );
+  const seenCombinedIds = new Set((primaryData.combinedBills || []).map((b) => b.id));
+  const seenCombinedReceipts = new Set(
+    (primaryData.combinedBills || []).map((b) => safeReceiptKey(b.receiptNo)).filter(Boolean)
+  );
+  const seenClaimIds = new Set((primaryData.warrantyClaims || []).map((w) => w.id));
+  const seenClaimReceipts = new Set(
+    (primaryData.warrantyClaims || []).map((w) => safeReceiptKey(w.receiptNo)).filter(Boolean)
+  );
+
+  const createOps: { refPath: string; id: string; data: Record<string, unknown> }[] = [];
+  const claimCreateOps: { refPath: string; id: string; data: Record<string, unknown> }[] = [];
+  const chargingUpgrades: {
+    id: string;
+    status: 'delivered';
+    deliveredDate: string;
+    batteryStates: Record<string, { handoverStatus: 'received'; paymentStatus: PaymentStatus; deliveredDate: string }>;
+  }[] = [];
+  let skippedCount = 0;
+
+  for (const src of sources) {
+    // 1. Inventory
+    for (const item of src.inventory || []) {
+      if (item.ownerId && item.ownerId !== uid) continue;
+      const cleanId = sanitizeId(item.id || '') || generateDocId('inv');
+      if (seenInvIds.has(cleanId)) {
+        skippedCount++;
+        continue;
+      }
+      seenInvIds.add(cleanId);
+      createOps.push({
+        refPath: `shops/${uid}/inventory`,
+        id: cleanId,
+        data: {
+          ownerId: uid,
+          batteryName: sanitizeText(item.batteryName || 'Battery', FIELD_LIMITS.batteryName) || 'Battery',
+          brand: sanitizeText(item.brand || '', FIELD_LIMITS.brand),
+          capacityAh: sanitizeText(item.capacityAh || '100', FIELD_LIMITS.capacityAh) || '100',
+          voltage: sanitizeText(item.voltage || '12V', FIELD_LIMITS.voltage) || '12V',
+          purchasePrice: clampNumber(Number(item.purchasePrice) || 0, 0, 10000000),
+          sellingPrice: clampNumber(Number(item.sellingPrice) || 0, 0, 10000000),
+          quantity: clampNumber(Math.round(Number(item.quantity) || 0), 0, 1000000),
+          minStockAlert: clampNumber(Math.round(Number(item.minStockAlert) || 0), 0, 100000),
+          warrantyDefault: sanitizeText(item.warrantyDefault || '', FIELD_LIMITS.warranty),
+          notes: sanitizeText(item.notes || '', FIELD_LIMITS.notes),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    // 2. Battery Sales
+    for (const sale of src.sales || []) {
+      if (sale.ownerId && sale.ownerId !== uid) continue;
+      const cleanId = sanitizeId(sale.id || '') || generateDocId('sale');
+      const receiptNo = buildValidReceiptNo(sale.receiptNo, 'AMB');
+      const rKey = safeReceiptKey(receiptNo);
+      if (seenSaleIds.has(cleanId) || (rKey && seenSaleReceipts.has(rKey))) {
+        skippedCount++;
+        continue;
+      }
+      seenSaleIds.add(cleanId);
+      if (rKey) seenSaleReceipts.add(rKey);
+      const safeWarrantyStatus =
+        sale.warrantyStatus === 'active' || sale.warrantyStatus === 'none'
+          ? { warrantyStatus: sale.warrantyStatus }
+          : {};
+      const safeWarrantyCard =
+        typeof sale.warrantyCardNo === 'string' && sale.warrantyCardNo.trim()
+          ? { warrantyCardNo: sanitizeText(sale.warrantyCardNo, FIELD_LIMITS.warranty) }
+          : {};
+      createOps.push({
+        refPath: `shops/${uid}/sales`,
+        id: cleanId,
+        data: {
+          ownerId: uid,
+          receiptNo,
+          saleDate: ensureValidDate(sale.saleDate),
+          customerName: sanitizeText(sale.customerName || 'Customer', FIELD_LIMITS.customerName) || 'Customer',
+          mobileNumber: sanitizeText(sale.mobileNumber || '', FIELD_LIMITS.mobileNumber),
+          inventoryItemId: sanitizeId(sale.inventoryItemId || ''),
+          batteryName: sanitizeText(sale.batteryName || 'Battery', FIELD_LIMITS.batteryName) || 'Battery',
+          capacityAh: sanitizeText(sale.capacityAh || '100', FIELD_LIMITS.capacityAh) || '100',
+          voltage: sanitizeText(sale.voltage || '12V', FIELD_LIMITS.voltage),
+          quantity: clampNumber(Math.round(Number(sale.quantity) || 1), 1, 10000),
+          warranty: sanitizeText(sale.warranty || '', FIELD_LIMITS.warranty),
+          unitPrice: clampNumber(Number(sale.unitPrice) || 0, 0, 10000000),
+          unitCost: clampNumber(Number(sale.unitCost) || 0, 0, 10000000),
+          discount: clampNumber(Number(sale.discount) || 0, 0, 10000000),
+          totalAmount: clampNumber(Number(sale.totalAmount) || 0, 0, 100000000),
+          profit: clampNumber(Number(sale.profit) || 0, -100000000, 100000000),
+          ...buildPaymentSplitFields(sale),
+          ...safeWarrantyStatus,
+          ...safeWarrantyCard,
+          notes: sanitizeText(sale.notes || '', FIELD_LIMITS.notes),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    // 3. Charging Tickets (respects newer Undo updates cleanly!)
+    for (const chg of src.chargingTickets || []) {
+      if (chg.ownerId && chg.ownerId !== uid) continue;
+      const cleanId = sanitizeId(chg.id || '') || generateDocId('chg');
+      const targetStatus: 'charging' | 'ready' | 'delivered' =
+        chg.status === 'delivered' ? 'delivered' : chg.status === 'ready' ? 'ready' : 'charging';
+      const resolvedDeliveredDate =
+        targetStatus === 'delivered'
+          ? sanitizeText(chg.deliveredDate || chg.dropDate || getTodayDateString(), 30) || getTodayDateString()
+          : '';
+
+      const existingPrimary = seenChgById.get(cleanId);
+      if (existingPrimary) {
+        const primaryUpdatedMs = getTimestampMillis(existingPrimary.updatedAt);
+        const sourceUpdatedMs = getTimestampMillis(chg.updatedAt);
+        if (
+          existingPrimary.status !== 'delivered' &&
+          targetStatus === 'delivered' &&
+          sourceUpdatedMs > primaryUpdatedMs
+        ) {
+          const deliveredStates = Object.fromEntries(
+            resolveChargingBatteries(chg).map((b) => [
+              b.id,
+              {
+                handoverStatus: 'received' as const,
+                paymentStatus: 'paid' as const,
+                deliveredDate: resolvedDeliveredDate,
+              },
+            ])
+          );
+          chargingUpgrades.push({
+            id: cleanId,
+            status: 'delivered',
+            deliveredDate: resolvedDeliveredDate,
+            batteryStates: deliveredStates,
+          });
+        } else {
+          skippedCount++;
+        }
+        continue;
+      }
+
+      const receiptNo = buildValidReceiptNo(chg.receiptNo, 'CHG');
+      const rKey = safeReceiptKey(receiptNo);
+      if (rKey && seenChgReceipts.has(rKey)) {
+        skippedCount++;
+        continue;
+      }
+      seenChgById.set(cleanId, chg);
+      if (rKey) seenChgReceipts.add(rKey);
+
+      const paymentStatus: PaymentStatus =
+        targetStatus === 'delivered' || chg.paymentStatus === 'paid' ? 'paid' : 'pending';
+      const mergedBatteries: ChargingBatteryItem[] = Array.isArray(chg.batteries)
+        ? chg.batteries
+            .slice(0, 20)
+            .map((b, idx) => ({
+              id: sanitizeId(b.id || '') || `${cleanId}-battery-${idx + 1}`,
+              batteryName: sanitizeText(b.batteryName || 'Battery', FIELD_LIMITS.batteryName) || 'Battery',
+              voltage: sanitizeText(b.voltage || '150 Ah', FIELD_LIMITS.chargingVoltage) || '150 Ah',
+              serialNumber: sanitizeText(b.serialNumber || '', FIELD_LIMITS.serialNumber),
+              amount: clampNumber(Number(b.amount) || 0, 0, 100000000),
+            }))
+            .filter((b) => b.batteryName.length > 0)
+        : [];
+      const mergedBatteryStates =
+        chg.batteryStates && typeof chg.batteryStates === 'object'
+          ? chg.batteryStates
+          : mergedBatteries.length > 0
+            ? Object.fromEntries(
+                mergedBatteries.map((b, idx) => [
+                  b.id || `${cleanId}-battery-${idx + 1}`,
+                  {
+                    handoverStatus: targetStatus === 'delivered' ? ('received' as const) : ('pending' as const),
+                    paymentStatus,
+                    deliveredDate: targetStatus === 'delivered' ? resolvedDeliveredDate : '',
+                  },
+                ])
+              )
+            : undefined;
+      const serial = sanitizeText(chg.serialNumber || '', FIELD_LIMITS.serialNumber);
+
+      createOps.push({
+        refPath: `shops/${uid}/charging`,
+        id: cleanId,
+        data: {
+          ownerId: uid,
+          receiptNo,
+          dropDate: ensureValidDate(chg.dropDate),
+          customerName: sanitizeText(chg.customerName || 'Customer', FIELD_LIMITS.customerName) || 'Customer',
+          mobileNumber: sanitizeText(chg.mobileNumber || '', FIELD_LIMITS.mobileNumber),
+          batteryName: sanitizeText(chg.batteryName || 'Battery', FIELD_LIMITS.batteryName) || 'Battery',
+          voltage: sanitizeText(chg.voltage || '150 Ah', FIELD_LIMITS.chargingVoltage) || '150 Ah',
+          ...(serial ? { serialNumber: serial } : {}),
+          ...(mergedBatteries.length > 0 ? { batteries: mergedBatteries } : {}),
+          ...(mergedBatteryStates && Object.keys(mergedBatteryStates).length > 0
+            ? { batteryStates: mergedBatteryStates }
+            : {}),
+          amount: clampNumber(Number(chg.amount) || 0, 0, 100000000),
+          paymentStatus,
+          status: targetStatus,
+          deliveredDate: resolvedDeliveredDate,
+          ...buildPaymentSplitFields(chg),
+          notes: sanitizeText(chg.notes || '', FIELD_LIMITS.notes),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    // 4. Returns
+    const validReturnTypes: ReturnTypeOption[] = [
+      'warranty_claim',
+      'cash_refund',
+      'exchange',
+      'defective_return',
+    ];
+    for (const ret of src.returns || []) {
+      if (ret.ownerId && ret.ownerId !== uid) continue;
+      const cleanId = sanitizeId(ret.id || '') || generateDocId('ret');
+      const receiptNo = buildValidReceiptNo(ret.receiptNo, 'RET');
+      const rKey = safeReceiptKey(receiptNo);
+      if (seenRetIds.has(cleanId) || (rKey && seenRetReceipts.has(rKey))) {
+        skippedCount++;
+        continue;
+      }
+      seenRetIds.add(cleanId);
+      if (rKey) seenRetReceipts.add(rKey);
+      const safeType = validReturnTypes.includes(ret.returnType) ? ret.returnType : 'warranty_claim';
+      createOps.push({
+        refPath: `shops/${uid}/returns`,
+        id: cleanId,
+        data: {
+          ownerId: uid,
+          receiptNo,
+          originalReceiptNo: sanitizeText(ret.originalReceiptNo || '', FIELD_LIMITS.receiptNo),
+          returnDate: ensureValidDate(ret.returnDate),
+          customerName: sanitizeText(ret.customerName || 'Customer', FIELD_LIMITS.customerName) || 'Customer',
+          mobileNumber: sanitizeText(ret.mobileNumber || '', FIELD_LIMITS.mobileNumber),
+          batteryName: sanitizeText(ret.batteryName || 'Battery', FIELD_LIMITS.batteryName) || 'Battery',
+          capacityAh: sanitizeText(ret.capacityAh || '', FIELD_LIMITS.capacityAh),
+          quantity: clampNumber(Math.round(Number(ret.quantity) || 1), 1, 10000),
+          returnType: safeType,
+          refundAmount: clampNumber(Number(ret.refundAmount) || 0, 0, 100000000),
+          restocked: Boolean(ret.restocked),
+          inventoryItemId: sanitizeId(ret.inventoryItemId || ''),
+          reason: sanitizeText(ret.reason || '', FIELD_LIMITS.reason),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    // 5. Tehzab Sales
+    const validTzbTypes: TehzabProductType[] = ['tehzab', 'distilled_water', 'electrolyte'];
+    for (const tzb of src.tehzabSales || []) {
+      if (tzb.ownerId && tzb.ownerId !== uid) continue;
+      const cleanId = sanitizeId(tzb.id || '') || generateDocId('tzb');
+      const receiptNo = buildValidReceiptNo(tzb.receiptNo, 'TZB');
+      const rKey = safeReceiptKey(receiptNo);
+      if (seenTzbIds.has(cleanId) || (rKey && seenTzbReceipts.has(rKey))) {
+        skippedCount++;
+        continue;
+      }
+      seenTzbIds.add(cleanId);
+      if (rKey) seenTzbReceipts.add(rKey);
+      const safeType = validTzbTypes.includes(tzb.productType) ? tzb.productType : 'tehzab';
+      createOps.push({
+        refPath: `shops/${uid}/tehzabSales`,
+        id: cleanId,
+        data: {
+          ownerId: uid,
+          receiptNo,
+          saleDate: ensureValidDate(tzb.saleDate),
+          customerName: sanitizeText(tzb.customerName || 'Walk-in Customer', FIELD_LIMITS.customerName) || 'Walk-in Customer',
+          mobileNumber: sanitizeText(tzb.mobileNumber || '', FIELD_LIMITS.mobileNumber),
+          productType: safeType,
+          litersLabel: sanitizeText(tzb.litersLabel || '1L', FIELD_LIMITS.litersLabel) || '1L',
+          litersNumeric: clampNumber(Number(tzb.litersNumeric) || 1, 0.1, 100000),
+          quantity: clampNumber(Math.round(Number(tzb.quantity) || 1), 1, 10000),
+          unitPrice: clampNumber(Number(tzb.unitPrice) || 0, 0, 1000000),
+          totalAmount: clampNumber(Number(tzb.totalAmount) || 0, 0, 100000000),
+          ...buildPaymentSplitFields(tzb),
+          notes: sanitizeText(tzb.notes || '', FIELD_LIMITS.notes),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    // 6. Terminal Sales
+    for (const trm of src.terminalSales || []) {
+      if (trm.ownerId && trm.ownerId !== uid) continue;
+      const cleanId = sanitizeId(trm.id || '') || generateDocId('trm');
+      if (seenTermIds.has(cleanId)) {
+        skippedCount++;
+        continue;
+      }
+      seenTermIds.add(cleanId);
+      const qty = clampNumber(Math.round(Number(trm.quantity) || 1), 1, 10000);
+      const price = clampNumber(Number(trm.price) || 0, 0, 100000000);
+      const unitPrice = clampNumber(
+        Number(trm.unitPrice) > 0 ? Number(trm.unitPrice) : price / qty,
+        0,
+        10000000
+      );
+      const receiptNo = sanitizeId(trm.receiptNo || '', FIELD_LIMITS.receiptNo) || getTerminalReceiptNo({ id: cleanId });
+      createOps.push({
+        refPath: `shops/${uid}/terminalSales`,
+        id: cleanId,
+        data: {
+          ownerId: uid,
+          receiptNo,
+          saleDate: ensureValidDate(trm.saleDate),
+          terminalName: sanitizeText(trm.terminalName || 'Battery Terminal', FIELD_LIMITS.terminalName) || 'Battery Terminal',
+          quantity: qty,
+          unitPrice,
+          price,
+          customerName: sanitizeText(trm.customerName || 'Walk-in Customer', FIELD_LIMITS.customerName),
+          mobileNumber: sanitizeText(trm.mobileNumber || '', FIELD_LIMITS.mobileNumber),
+          notes: sanitizeText(trm.notes || '', FIELD_LIMITS.notes),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    // 7. Expenses
+    for (const exp of src.expenses || []) {
+      if (exp.ownerId && exp.ownerId !== uid) continue;
+      const cleanId = sanitizeId(exp.id || '') || generateDocId('exp');
+      if (seenExpIds.has(cleanId)) {
+        skippedCount++;
+        continue;
+      }
+      seenExpIds.add(cleanId);
+      createOps.push({
+        refPath: `shops/${uid}/expenses`,
+        id: cleanId,
+        data: {
+          ownerId: uid,
+          expenseDate: ensureValidDate(exp.expenseDate),
+          expenseName: sanitizeText(exp.expenseName || 'Shop Expense', FIELD_LIMITS.expenseName) || 'Shop Expense',
+          amount: clampNumber(Number(exp.amount) || 0, 0, 10000000),
+          notes: sanitizeText(exp.notes || '', FIELD_LIMITS.notes),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    // 8. Shop Barcodes
+    const validCats: ShopBarcodeCategory[] = ['selling', 'charging', 'tehzab', 'terminal'];
+    for (const bc of src.barcodeItems || []) {
+      if (bc.ownerId && bc.ownerId !== uid) continue;
+      const cleanId = sanitizeId(bc.id || '') || generateDocId('bc');
+      const cleanCode = sanitizeBarcodeCode(bc.code || '') || `BC-${cleanId.slice(-4).toUpperCase()}`;
+      if (seenBarcodeIds.has(cleanId) || seenBarcodeCodes.has(cleanCode.toUpperCase())) {
+        skippedCount++;
+        continue;
+      }
+      seenBarcodeIds.add(cleanId);
+      seenBarcodeCodes.add(cleanCode.toUpperCase());
+      const safeCat = validCats.includes(bc.category) ? bc.category : 'selling';
+      const safeTzb = validTzbTypes.includes(bc.tehzabProductType) ? bc.tehzabProductType : 'tehzab';
+      createOps.push({
+        refPath: `shops/${uid}/barcodeItems`,
+        id: cleanId,
+        data: {
+          ownerId: uid,
+          code: cleanCode,
+          category: safeCat,
+          label: sanitizeText(bc.label || 'Shop Item', FIELD_LIMITS.barcodeLabel) || 'Shop Item',
+          price: clampNumber(Number(bc.price) || 0, 0, 10000000),
+          spec: sanitizeText(bc.spec || '', FIELD_LIMITS.barcodeSpec),
+          litersNumeric: clampNumber(Number(bc.litersNumeric) || 0, 0, 100000),
+          tehzabProductType: safeTzb,
+          warranty: sanitizeText(bc.warranty || '', FIELD_LIMITS.warranty),
+          inventoryItemId: sanitizeId(bc.inventoryItemId || ''),
+          unitCost: clampNumber(Number(bc.unitCost) || 0, 0, 10000000),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    // 9. Combined Bills
+    for (const cb of src.combinedBills || []) {
+      if (cb.ownerId && cb.ownerId !== uid) continue;
+      if (!Array.isArray(cb.items) || cb.items.length === 0) continue;
+      const cleanId = sanitizeId(cb.id || '') || generateDocId('pos');
+      const receiptNo = buildValidReceiptNo(cb.receiptNo, 'POS');
+      const rKey = safeReceiptKey(receiptNo);
+      if (seenCombinedIds.has(cleanId) || (rKey && seenCombinedReceipts.has(rKey))) {
+        skippedCount++;
+        continue;
+      }
+      seenCombinedIds.add(cleanId);
+      if (rKey) seenCombinedReceipts.add(rKey);
+      const safeItems = cb.items.slice(0, 50).map((it) => ({
+        barcodeCode: sanitizeText(it.barcodeCode || '', FIELD_LIMITS.barcodeCode),
+        category: validCats.includes(it.category) ? it.category : 'selling',
+        label: sanitizeText(it.label || 'Item', FIELD_LIMITS.barcodeLabel) || 'Item',
+        spec: sanitizeText(it.spec || '', FIELD_LIMITS.barcodeSpec),
+        quantity: clampNumber(Math.round(Number(it.quantity) || 1), 1, 10000),
+        unitPrice: clampNumber(Number(it.unitPrice) || 0, 0, 10000000),
+        lineTotal: clampNumber(Number(it.lineTotal) || 0, 0, 100000000),
+        warranty: sanitizeText(it.warranty || '', FIELD_LIMITS.warranty),
+        linkedDocId: sanitizeId(it.linkedDocId || ''),
+        linkedReceiptNo: sanitizeText(it.linkedReceiptNo || '', FIELD_LIMITS.receiptNo),
+      }));
+      createOps.push({
+        refPath: `shops/${uid}/combinedBills`,
+        id: cleanId,
+        data: {
+          ownerId: uid,
+          receiptNo,
+          billDate: ensureValidDate(cb.billDate),
+          customerName: sanitizeText(cb.customerName || 'Walk-in Customer', FIELD_LIMITS.customerName) || 'Walk-in Customer',
+          mobileNumber: sanitizeText(cb.mobileNumber || '', FIELD_LIMITS.mobileNumber),
+          items: safeItems,
+          itemCount: safeItems.length,
+          subtotal: clampNumber(Number(cb.subtotal) || 0, 0, 100000000),
+          discount: clampNumber(Number(cb.discount) || 0, 0, 10000000),
+          totalAmount: clampNumber(Number(cb.totalAmount) || 0, 0, 100000000),
+          paymentStatus: cb.paymentStatus === 'pending' ? 'pending' : 'paid',
+          ...buildPaymentSplitFields(cb),
+          notes: sanitizeText(cb.notes || '', FIELD_LIMITS.notes),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    // 10. Warranty Claims (must follow parent sales commit)
+    const validActions: WarrantyClaimAction[] = ['replaced_removed', 'voided_removed', 'company_claim'];
+    for (const wc of src.warrantyClaims || []) {
+      if (wc.ownerId && wc.ownerId !== uid) continue;
+      const cleanId = sanitizeId(wc.id || '') || generateDocId('claim');
+      const cleanSaleId = sanitizeId(wc.saleId || '');
+      if (!cleanSaleId || !seenSaleIds.has(cleanSaleId)) {
+        skippedCount++;
+        continue;
+      }
+      const receiptNo = buildValidReceiptNo(wc.receiptNo, 'WRN');
+      const rKey = safeReceiptKey(receiptNo);
+      if (seenClaimIds.has(cleanId) || (rKey && seenClaimReceipts.has(rKey))) {
+        skippedCount++;
+        continue;
+      }
+      seenClaimIds.add(cleanId);
+      if (rKey) seenClaimReceipts.add(rKey);
+      const safeAction = validActions.includes(wc.claimAction) ? wc.claimAction : 'replaced_removed';
+      claimCreateOps.push({
+        refPath: `shops/${uid}/warrantyClaims`,
+        id: cleanId,
+        data: {
+          ownerId: uid,
+          receiptNo,
+          saleId: cleanSaleId,
+          originalReceiptNo: sanitizeText(wc.originalReceiptNo || receiptNo, FIELD_LIMITS.receiptNo) || receiptNo,
+          claimDate: ensureValidDate(wc.claimDate),
+          originalSaleDate: ensureValidDate(wc.originalSaleDate),
+          customerName: sanitizeText(wc.customerName || 'Customer', FIELD_LIMITS.customerName) || 'Customer',
+          mobileNumber: sanitizeText(wc.mobileNumber || '', FIELD_LIMITS.mobileNumber),
+          batteryName: sanitizeText(wc.batteryName || 'Battery', FIELD_LIMITS.batteryName) || 'Battery',
+          capacityAh: sanitizeText(wc.capacityAh || '', FIELD_LIMITS.capacityAh),
+          warrantyPeriod: sanitizeText(wc.warrantyPeriod || '', FIELD_LIMITS.warranty),
+          warrantyCardNo: sanitizeText(wc.warrantyCardNo || '', FIELD_LIMITS.warranty),
+          oldBatterySerial: sanitizeText(wc.oldBatterySerial || '', FIELD_LIMITS.warranty),
+          replacementSerial: sanitizeText(wc.replacementSerial || '', FIELD_LIMITS.warranty),
+          claimAction: safeAction,
+          diagnosticFault: sanitizeText(wc.diagnosticFault || 'Warranty Claim', FIELD_LIMITS.diagnosticFault) || 'Warranty Claim',
+          notes: sanitizeText(wc.notes || '', FIELD_LIMITS.notes),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+  }
+
+  const CHUNK_SIZE = 350;
+  for (let i = 0; i < createOps.length; i += CHUNK_SIZE) {
+    const batch = writeBatch(primaryDb);
+    for (const op of createOps.slice(i, i + CHUNK_SIZE)) {
+      batch.set(doc(primaryDb, op.refPath, op.id), op.data);
+    }
+    await batch.commit();
+  }
+
+  for (let i = 0; i < claimCreateOps.length; i += CHUNK_SIZE) {
+    const batch = writeBatch(primaryDb);
+    for (const op of claimCreateOps.slice(i, i + CHUNK_SIZE)) {
+      batch.set(doc(primaryDb, op.refPath, op.id), op.data);
+    }
+    await batch.commit();
+  }
+
+  for (let i = 0; i < chargingUpgrades.length; i += CHUNK_SIZE) {
+    const batch = writeBatch(primaryDb);
+    for (const upd of chargingUpgrades.slice(i, i + CHUNK_SIZE)) {
+      batch.update(doc(primaryDb, `shops/${uid}/charging`, upd.id), {
+        status: upd.status,
+        paymentStatus: 'paid',
+        deliveredDate: upd.deliveredDate,
+        batteryStates: upd.batteryStates,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  }
+
+  const importedCount = createOps.length + claimCreateOps.length;
+  const upgradedCount = chargingUpgrades.length;
+  const summary =
+    importedCount === 0 && upgradedCount === 0 && !profileMigrated
+      ? `All cloud & device records are already in sync (${skippedCount} verified).`
+      : `Merged ${importedCount} missing record(s)${
+          upgradedCount > 0 ? `, updated ${upgradedCount} handover status(es)` : ''
+        }${profileMigrated ? ' + restored Shop Profile' : ''} safely without altering existing data.`;
+
+  return {
+    importedCount,
+    upgradedCount,
+    skippedCount,
+    profileMigrated,
+    secondaryDbReachable,
+    summary,
+  };
+}

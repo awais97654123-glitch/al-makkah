@@ -79,6 +79,12 @@ export const SettingsPage = React.memo(function SettingsPage() {
     updateShopProfile,
     restoreShopBackup,
     clearLocalCacheAndResync,
+    syncAndMergeAllData,
+    mergeInProgress,
+    cloudDatabaseId,
+    firestoreSyncStatus,
+    lastCloudSyncAt,
+    lastMergeSummary,
     autoBackupConfig,
     vaultBackups,
     backupRunning,
@@ -2455,12 +2461,33 @@ export const SettingsPage = React.memo(function SettingsPage() {
 
                   <button
                     type="button"
+                    disabled={mergeInProgress}
+                    onClick={() => void syncAndMergeAllData({ manual: true })}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-xl cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${mergeInProgress ? 'animate-spin' : ''}`} />
+                    {mergeInProgress ? 'Merging Cloud Data...' : 'Sync & Merge All Devices'}
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={clearLocalCacheAndResync}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-xl cursor-pointer"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
                     Clear Cache &amp; Resync
                   </button>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-[11px] text-slate-600 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Cloud DB: <strong className="font-mono-num text-slate-800">{cloudDatabaseId}</strong>
+                    {' · '}Status: <strong className="uppercase text-slate-800">{firestoreSyncStatus}</strong>
+                    {lastCloudSyncAt ? ` · Updated ${new Date(lastCloudSyncAt).toLocaleTimeString()}` : ''}
+                  </span>
+                  {lastMergeSummary && (
+                    <span className="text-emerald-700 font-semibold">{lastMergeSummary}</span>
+                  )}
                 </div>
 
                 {auditResult && (

@@ -54,7 +54,10 @@ function parseAuthError(err: unknown): string {
     return 'Google sign-in window was closed before completing. Please try again.';
   }
   if (code === 'auth/popup-blocked') {
-    return 'Popup was blocked by your browser. Please allow popups for this site and retry.';
+    return 'Popup was blocked by your browser — switching to full-page Google Sign-In or allow popups and retry.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return 'This domain is not authorized in Firebase Authentication > Settings > Authorized domains.';
   }
   return msg || 'Authentication failed. Please try again.';
 }

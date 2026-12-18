@@ -445,44 +445,7 @@ export const HistoryPage = React.memo(function HistoryPage() {
         setActiveReceipt({ kind: 'combined', data: linkedCombined }, autoPrint, initialTab);
         return;
       }
-      const receiptNo = `TRM-${trm.saleDate.replace(/-/g, '').slice(-6)}-${trm.id.slice(-4).toUpperCase()}`;
-      setActiveReceipt(
-        {
-          kind: 'combined',
-          data: {
-            id: trm.id,
-            ownerId: trm.ownerId,
-            receiptNo,
-            billDate: trm.saleDate,
-            customerName: 'Walk-in Customer',
-            mobileNumber: '',
-            items: [
-              {
-                barcodeCode: 'TERMINAL',
-                category: 'terminal',
-                label: trm.terminalName,
-                spec: '',
-                quantity: 1,
-                unitPrice: trm.price,
-                lineTotal: trm.price,
-                warranty: '',
-                linkedDocId: trm.id,
-                linkedReceiptNo: receiptNo,
-              },
-            ],
-            itemCount: 1,
-            subtotal: trm.price,
-            discount: 0,
-            totalAmount: trm.price,
-            paymentStatus: 'paid',
-            notes: '',
-            createdAt: trm.createdAt,
-            updatedAt: trm.updatedAt,
-          },
-        },
-        autoPrint,
-        initialTab
-      );
+      setActiveReceipt({ kind: 'terminal', data: trm }, autoPrint, initialTab);
     },
     [combinedBills, setActiveReceipt]
   );

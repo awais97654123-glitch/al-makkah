@@ -45,7 +45,7 @@ export function sanitizeText(value: string, maxLen: number): string {
   return value.trim().slice(0, maxLen);
 }
 
-export function sanitizeId(value: string, maxLen = FIELD_LIMITS.id): string {
+export function sanitizeId(value: string, maxLen: number = FIELD_LIMITS.id): string {
   const cleaned = value.trim().replace(/[^a-zA-Z0-9_-]/g, '');
   return cleaned.slice(0, maxLen);
 }

@@ -168,11 +168,11 @@ service cloud.firestore {
         && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100
         && data.mobileNumber is string && data.mobileNumber.size() <= 30
         && data.batteryName is string && data.batteryName.size() >= 1 && data.batteryName.size() <= 120
-        && data.voltage is string && data.voltage.size() >= 1 && data.voltage.size() <= 30
+        && data.voltage is string && data.voltage.size() <= 30
         && (!('serialNumber' in data) || (data.serialNumber is string && data.serialNumber.size() <= 80))
         && (!('batteries' in data) || (data.batteries is list && data.batteries.size() >= 1 && data.batteries.size() <= 20))
         && (!('batteryStates' in data) || (data.batteryStates is map && data.batteryStates.keys().size() <= 20))
-        && data.amount is number && data.amount >= 0 && data.amount <= 1000000
+        && data.amount is number && data.amount >= 0 && data.amount <= 100000000
         && data.paymentStatus in ['paid', 'pending']
         && data.status in ['charging', 'ready', 'delivered']
         && data.deliveredDate is string && data.deliveredDate.size() <= 30
@@ -334,7 +334,7 @@ service cloud.firestore {
         && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
         && data.category in ['sale', 'charging', 'tehzab', 'terminal', 'expense', 'return', 'inventory', 'warranty', 'barcode', 'print', 'search', 'security']
         && data.action is string && data.action.size() >= 1 && data.action.size() <= 40
-        && data.action.matches('^[a-z_]+$')
+        && data.action.matches('^[a-z0-9_]+$')
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
         && data.detail is string && data.detail.size() <= 300
         && data.refNo is string && data.refNo.size() <= 60
@@ -612,7 +612,11 @@ service cloud.firestore {
           && isValidId(shopId)
           && isValidId(ticketId)
           && isValidChargingTicket(incoming())
-          && incoming().status == 'charging'
+          && incoming().status in ['charging', 'ready', 'delivered']
+          && (
+            incoming().status != 'delivered'
+            || incoming().paymentStatus in ['paid', 'pending']
+          )
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && isShopOwner(shopId);
@@ -627,15 +631,14 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Action 0: Reverse one received battery without changing payment fields
+            // Action 0: Reverse one received battery without changing payment/amount fields
             (
-              existing().status == 'delivered'
-              && incoming().status == 'ready'
+              existing().status in ['delivered', 'ready', 'charging']
+              && incoming().status in ['ready', 'charging']
               && incoming().deliveredDate == ''
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'batteryStates', 'deliveredDate', 'updatedAt'
               ])
-              && incoming().diff(existing()).affectedKeys().hasAny(['batteryStates'])
             ) ||
             // Action 1: Mark Ready for Pickup
             (
@@ -805,9 +808,10 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Action: Edit Terminal Name, Quantity, Unit Price, Total, or Sale Date
+            // Action: Edit Terminal Name, Quantity, Unit Price, Total, Customer, ReceiptNo, or Sale Date
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'terminalName', 'quantity', 'unitPrice', 'price', 'saleDate', 'updatedAt'
+              'receiptNo', 'terminalName', 'quantity', 'unitPrice', 'price',
+              'saleDate', 'customerName', 'mobileNumber', 'notes', 'updatedAt'
             ])
           )
           && isShopOwner(shopId);

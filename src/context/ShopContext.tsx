@@ -3,6 +3,8 @@ import {
   User,
   onAuthStateChanged,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   sendEmailVerification,
@@ -18,6 +20,7 @@ import {
   doc,
   FieldPath,
   getDoc,
+  getDocFromServer,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -35,9 +38,11 @@ import {
   auth,
   db,
   flushPendingFirestoreWrites,
+  getSecondaryFirestoreDb,
   googleProvider,
   handleFirestoreError,
   OperationType,
+  PRIMARY_FIRESTORE_DATABASE_ID,
   purgeFirestoreLocalCache,
   reconnectFirestoreNetwork,
 } from '../firebase';
@@ -88,11 +93,19 @@ import { installGlobalErrorCapture, logIncident } from '../utils/diagnostics';
 import {
   ALL_RESTORE_SCOPE,
   createVerifiedShopBackup,
+  getRollingRecoverySnapshotData,
   parseAndVerifyBackupFile,
   saveRollingRecoverySnapshot,
   type RestoreScopeSelection,
   type ShopBackupFile,
 } from '../utils/backup';
+import {
+  buildSafeProfilePayload,
+  mergeAllSourcesIntoPrimaryCloud,
+  probeSecondaryShopProfile,
+  type CloudMergeResult,
+  type MergeableCollectionsSnapshot,
+} from '../utils/cloudMerge';
 import { downloadOfflineReadableReport } from '../utils/offlineReport';
 import {
   DEFAULT_LOCAL_FOLDER_CONFIG,
@@ -165,6 +178,7 @@ const PENDING_SIGNUP_STORAGE_KEY = 'al_makka_pending_signup';
 const LEGACY_WARM_CACHE_KEY = 'al_makka_pos_warm_v1';
 const WARM_CACHE_PREFIX = 'al_makka_pos_warm_v2_';
 const LAST_UID_KEY = 'al_makka_last_uid';
+const DEVICE_MERGE_DONE_PREFIX = 'al_makka_device_merged_v1_';
 // Auto-print is disabled globally — saving a bill opens the Bill Screen with Print & WhatsApp buttons.
 function shouldAutoPrintNewBill(): boolean {
   return false;
@@ -185,18 +199,26 @@ function clearAllWarmCaches() {
   }
 }
 
+function readWarmCacheForUid(uid: string): WarmCacheSnapshot | null {
+  try {
+    const raw = localStorage.getItem(getWarmCacheKeyForUid(uid));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as WarmCacheSnapshot;
+    if (!parsed || parsed.uid !== uid || !parsed.shopProfile || parsed.shopProfile.ownerId !== uid) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 function readWarmCache(): WarmCacheSnapshot | null {
   try {
     localStorage.removeItem(LEGACY_WARM_CACHE_KEY);
     const lastUid = localStorage.getItem(LAST_UID_KEY);
     if (!lastUid) return null;
-    const raw = localStorage.getItem(getWarmCacheKeyForUid(lastUid));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as WarmCacheSnapshot;
-    if (!parsed || parsed.uid !== lastUid || !parsed.shopProfile || parsed.shopProfile.ownerId !== lastUid) {
-      return null;
-    }
-    return parsed;
+    return readWarmCacheForUid(lastUid);
   } catch {
     return null;
   }
@@ -241,7 +263,12 @@ interface ShopContextValue {
   dataLoading: boolean;
   firestoreSyncStatus: FirestoreSyncStatus;
   firestoreSyncError: string | null;
+  cloudDatabaseId: string;
+  lastCloudSyncAt: string | null;
+  mergeInProgress: boolean;
+  lastMergeSummary: string | null;
   retryFirestoreSync: () => Promise<void>;
+  syncAndMergeAllData: (options?: { manual?: boolean }) => Promise<CloudMergeResult | null>;
   shopProfile: ShopProfile | null;
   inventory: InventoryItem[];
   sales: BatterySale[];
@@ -627,6 +654,14 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const [dataLoading, setDataLoading] = useState(false);
   const [firestoreSyncStatus, setFirestoreSyncStatus] = useState<FirestoreSyncStatus>('idle');
   const [firestoreSyncError, setFirestoreSyncError] = useState<string | null>(null);
+  const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
+  const [mergeInProgress, setMergeInProgress] = useState(false);
+  const [lastMergeSummary, setLastMergeSummary] = useState<string | null>(null);
+  const mergeInFlightRef = React.useRef(false);
+  const preMergeLocalSnapRef = React.useRef<{ uid: string; snap: MergeableCollectionsSnapshot | null }>({
+    uid: initialWarm?.uid ?? '',
+    snap: initialWarm ?? null,
+  });
 
   // Instant frame-0 hydration from previous verified session cache (cleared strictly on sign-out / UID switch)
   const [shopProfile, setShopProfile] = useState<ShopProfile | null>(
@@ -701,7 +736,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   );
   const syncErrorsRef = React.useRef(new Map<string, string>());
 
-  const clearAccountScopedState = useCallback(() => {
+  const clearAccountScopedState = useCallback((preserveWarmCaches = false) => {
     syncGenerationRef.current += 1;
     localFolderWorkerRef.current?.stop();
     localFolderWorkerRef.current = null;
@@ -709,7 +744,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     pendingScannedRef.current = [];
     syncMetadataRef.current.clear();
     syncErrorsRef.current.clear();
-    writeWarmCache(null);
+    if (!preserveWarmCaches) {
+      writeWarmCache(null);
+    }
     setLocalFolderConnected(false);
     setLocalFolderNeedsPermission(false);
     setLocalFolderSyncing(false);
@@ -756,12 +793,13 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         setFirestoreSyncStatus('offline');
       } else {
         const snapshots = Array.from(syncMetadataRef.current.values());
-        setFirestoreSyncStatus(
-          snapshots.length < 12 ||
-            snapshots.some((item) => item.fromCache || item.hasPendingWrites)
-            ? 'syncing'
-            : 'synced'
-        );
+        const syncedNow =
+          snapshots.length >= 11 &&
+          !snapshots.some((item) => item.fromCache || item.hasPendingWrites);
+        setFirestoreSyncStatus(syncedNow ? 'synced' : 'syncing');
+        if (syncedNow) {
+          setLastCloudSyncAt(new Date().toISOString());
+        }
       }
     },
     []
@@ -841,6 +879,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
       if (isTransientOffline) {
         console.warn(`Firestore offline/retry (${operationType} ${path ?? ''}): ${rawMsg}`);
+        setFirestoreSyncStatus(isBrowserOffline ? 'offline' : 'syncing');
         const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         setToasts((prev) => [
           ...prev.slice(-2),
@@ -856,6 +895,10 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         }, 4500);
         return;
       }
+
+      syncErrorsRef.current.set(`op_${operationType}`, rawMsg.slice(0, 140));
+      setFirestoreSyncError(Array.from(syncErrorsRef.current.values()).join(' · '));
+      setFirestoreSyncStatus('error');
 
       try {
         handleFirestoreError(error, operationType, path);
@@ -1039,13 +1082,50 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     combinedBills,
   ]);
 
-  // 1. Auth state observer
+  // 1. Auth state observer + mobile PWA Google redirect completion
   useEffect(() => {
+    void getRedirectResult(auth).catch((error) => {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code || '')
+          : '';
+      if (code && code !== 'auth/no-current-user') {
+        console.warn('Google redirect sign-in notice:', code);
+      }
+    });
+
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
+      const prevUid = observedAuthUidRef.current;
       const nextUid = firebaseUser?.uid ?? null;
-      if (observedAuthUidRef.current !== nextUid) {
+      if (prevUid !== nextUid) {
         observedAuthUidRef.current = nextUid;
-        clearAccountScopedState();
+        if (nextUid) {
+          // Capture any cached offline records from this device before listeners replace them
+          const warm = readWarmCacheForUid(nextUid);
+          const rolling = getRollingRecoverySnapshotData<MergeableCollectionsSnapshot>(nextUid);
+          preMergeLocalSnapRef.current = {
+            uid: nextUid,
+            snap: warm || rolling || null,
+          };
+          // Only preserve warm cache if booting directly from cold state (prevUid === null)
+          clearAccountScopedState(prevUid === null);
+          if (warm) {
+            setShopProfile(warm.shopProfile);
+            setInventory(warm.inventory);
+            setSales(warm.sales);
+            setChargingTickets(warm.chargingTickets);
+            setReturns(warm.returns);
+            setTehzabSales(warm.tehzabSales);
+            setTerminalSales(warm.terminalSales ?? []);
+            setExpenses(warm.expenses ?? []);
+            setWarrantyClaims(warm.warrantyClaims ?? []);
+            setBarcodeItems(warm.barcodeItems ?? []);
+            setCombinedBills(warm.combinedBills ?? []);
+          }
+        } else {
+          preMergeLocalSnapRef.current = { uid: '', snap: null };
+          clearAccountScopedState(false);
+        }
       }
       setUser(firebaseUser);
       setAuthLoading(false);
@@ -1056,7 +1136,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     return () => unsub();
   }, [clearAccountScopedState]);
 
-  // 2. Load shop profile when user is authenticated & verified (non-blocking if already warm)
+  // 2. Load shop profile from authoritative server (auto-migrating from legacy DB if present)
   useEffect(() => {
     if (!user || !user.emailVerified) {
       setProfileLoading(false);
@@ -1074,28 +1154,43 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const profileRef = doc(db, 'shops', user.uid);
 
     const handleMissingProfile = async () => {
+      // First check if profile exists in secondary/legacy database (`(default)` vs named DB)
+      const legacyProfile = await probeSecondaryShopProfile(
+        getSecondaryFirestoreDb(),
+        user.uid
+      );
+      if (legacyProfile && legacyProfile.ownerId === user.uid) {
+        const migratedPayload = buildSafeProfilePayload(
+          user.uid,
+          legacyProfile,
+          user.email || '',
+          user.displayName || 'Shop Owner'
+        );
+        await setDoc(profileRef, migratedPayload);
+        const freshMigrated = await getDocFromServer(profileRef).catch(() => getDoc(profileRef));
+        if (!cancelled && freshMigrated.exists()) {
+          setShopProfile(freshMigrated.data() as ShopProfile);
+          setProfileLoading(false);
+          return;
+        }
+      }
+
       const rawPending = localStorage.getItem(PENDING_SIGNUP_STORAGE_KEY);
       if (rawPending) {
         try {
           const parsed = JSON.parse(rawPending) as PendingSignupMeta & { uid?: string };
           if (!parsed.uid || parsed.uid === user.uid) {
-            const newProfile = {
-              ownerId: user.uid,
-              shopName:
-                sanitizeText(parsed.shopName || 'Al Makka Battery', FIELD_LIMITS.shopName) ||
-                'Al Makka Battery',
-              username:
-                sanitizeText(parsed.username || user.displayName || 'Shop Owner', FIELD_LIMITS.username) ||
-                'Shop Owner',
-              email: sanitizeText(user.email || '', FIELD_LIMITS.email),
-              phone: sanitizeText(parsed.phone || '', FIELD_LIMITS.phone),
-              address: sanitizeText(parsed.address || '', FIELD_LIMITS.address),
-              currency: 'Rs.',
-              receiptFooter: 'Warranty valid with original receipt only. Thank you for visiting!',
-              defaultTehzabRatePerLiter: 120,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            };
+            const newProfile = buildSafeProfilePayload(
+              user.uid,
+              {
+                shopName: parsed.shopName || 'Al Makka Battery',
+                username: parsed.username || user.displayName || 'Shop Owner',
+                phone: parsed.phone || '',
+                address: parsed.address || '',
+              },
+              user.email || '',
+              user.displayName || 'Shop Owner'
+            );
             await setDoc(profileRef, newProfile);
             localStorage.removeItem(PENDING_SIGNUP_STORAGE_KEY);
             const fresh = await getDoc(profileRef);
@@ -1114,12 +1209,20 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
     const loadOrAutoCreateProfile = async () => {
       try {
-        const snap = await getDoc(profileRef);
+        const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+        const snap = isOnline
+          ? await getDocFromServer(profileRef).catch(() => getDoc(profileRef))
+          : await getDoc(profileRef);
         if (cancelled) return;
         if (snap.exists()) {
           setShopProfile(snap.data() as ShopProfile);
-        } else {
+        } else if (isOnline) {
           await handleMissingProfile();
+        } else {
+          // Offline without server response: fall back to warm profile if same UID
+          if (!hasWarmForUid) {
+            await handleMissingProfile();
+          }
         }
         if (!cancelled) setProfileLoading(false);
       } catch (error) {
@@ -1542,7 +1645,27 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   // =========================================================================
 
   const loginWithGoogle = async () => {
-    await signInWithPopup(auth, googleProvider);
+    const isStandalonePwa =
+      typeof window !== 'undefined' &&
+      (window.matchMedia?.('(display-mode: standalone)')?.matches ||
+        Boolean((navigator as Navigator & { standalone?: boolean }).standalone));
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code || '')
+          : '';
+      const shouldRedirect =
+        code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment' ||
+        (isStandalonePwa && code !== 'auth/popup-closed-by-user');
+      if (shouldRedirect) {
+        await signInWithRedirect(auth, googleProvider);
+        return;
+      }
+      throw error;
+    }
   };
 
   const loginWithEmail = async (email: string, password: string) => {
@@ -2536,20 +2659,11 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         FIELD_LIMITS.email
       );
 
-      const result = await runTransaction(db, async (transaction) => {
-        const snapshot = await transaction.get(ticketRef);
-        if (!snapshot.exists()) {
-          throw new Error('Charging bill was not found. Refresh the history and try again.');
-        }
-
-        const currentTicket = {
-          ...snapshot.data(),
-          id: cleanId,
-        } as ChargingTicket;
+      const computeUndo = (currentTicket: ChargingTicket) => {
         const resolvedBatteries = resolveChargingBatteries(currentTicket);
-        const selectedBattery = resolvedBatteries.find(
-          (battery) => battery.id === cleanBatteryId
-        );
+        const selectedBattery =
+          resolvedBatteries.find((battery) => battery.id === cleanBatteryId) ||
+          (resolvedBatteries.length === 1 ? resolvedBatteries[0] : undefined);
         if (!selectedBattery) {
           throw new Error('Battery row was not found on this bill.');
         }
@@ -2557,33 +2671,36 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           return null;
         }
 
+        const targetBatteryId = selectedBattery.id;
         const nextBatteryStates = Object.fromEntries(
           resolvedBatteries.map((battery) => [
             battery.id,
             {
               handoverStatus:
-                battery.id === cleanBatteryId ? ('pending' as const) : battery.handoverStatus,
+                battery.id === targetBatteryId ? ('pending' as const) : battery.handoverStatus,
               paymentStatus: battery.paymentStatus,
               deliveredDate:
-                battery.id === cleanBatteryId ? '' : battery.deliveredDate,
+                battery.id === targetBatteryId ? '' : battery.deliveredDate,
             },
           ])
         );
         const wasDelivered = currentTicket.status === 'delivered';
-        const nextStatus = wasDelivered ? 'ready' : currentTicket.status;
+        const nextStatus = wasDelivered ? ('ready' as const) : currentTicket.status;
         const nextDeliveredDate = wasDelivered ? '' : currentTicket.deliveredDate;
 
-        transaction.update(ticketRef, {
-          batteryStates: nextBatteryStates,
-          ...(wasDelivered
-            ? {
-                status: 'ready',
-                deliveredDate: '',
-              }
-            : {}),
-          updatedAt: serverTimestamp(),
-        });
-        transaction.set(activityRef, {
+        const updatePayload: Record<string, unknown> = wasDelivered
+          ? {
+              batteryStates: nextBatteryStates,
+              status: 'ready',
+              deliveredDate: '',
+              updatedAt: serverTimestamp(),
+            }
+          : {
+              batteryStates: nextBatteryStates,
+              updatedAt: serverTimestamp(),
+            };
+
+        const activityPayload = {
           ownerId: activeUser.uid,
           category: 'charging',
           action: 'charging_handover_undo',
@@ -2592,14 +2709,16 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
             `${currentTicket.customerName} · ${selectedBattery.batteryName} · Received -> Pending; payment and fee unchanged.`,
             FIELD_LIMITS.logDetail
           ),
-          refNo: currentTicket.receiptNo,
+          refNo: sanitizeText(currentTicket.receiptNo || '', FIELD_LIMITS.logRefNo),
           actorName,
           actorEmail,
           createdAt: serverTimestamp(),
-        });
+        };
 
         return {
           batteryName: selectedBattery.batteryName,
+          updatePayload,
+          activityPayload,
           ticket: {
             ...currentTicket,
             batteryStates: nextBatteryStates,
@@ -2608,7 +2727,71 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
             updatedAt: Timestamp.now(),
           } satisfies ChargingTicket,
         };
-      });
+      };
+
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      if (isOnline) {
+        await flushPendingFirestoreWrites(3500).catch(() => {});
+      }
+
+      let result: ReturnType<typeof computeUndo> = null;
+      const runBatchFallback = async () => {
+        const localTicket = chargingTickets.find((t) => t.id === cleanId);
+        if (!localTicket) {
+          throw new Error('Charging bill was not found. Refresh the history and try again.');
+        }
+        const computed = computeUndo(localTicket);
+        if (!computed) return null;
+        const batch = writeBatch(db);
+        batch.update(ticketRef, computed.updatePayload);
+        batch.set(activityRef, computed.activityPayload);
+        await batch.commit();
+        return computed;
+      };
+
+      if (!isOnline) {
+        result = await runBatchFallback();
+      } else {
+        try {
+          result = await runTransaction(db, async (transaction) => {
+            const snapshot = await transaction.get(ticketRef);
+            if (!snapshot.exists()) {
+              throw new Error('Charging bill was not found. Refresh the history and try again.');
+            }
+            const currentTicket = {
+              ...snapshot.data(),
+              id: cleanId,
+            } as ChargingTicket;
+            const computed = computeUndo(currentTicket);
+            if (!computed) return null;
+
+            transaction.update(ticketRef, computed.updatePayload);
+            transaction.set(activityRef, computed.activityPayload);
+            return computed;
+          });
+        } catch (txError) {
+          const msg = (txError instanceof Error ? txError.message : String(txError)).toLowerCase();
+          const code =
+            typeof txError === 'object' && txError !== null && 'code' in txError
+              ? String((txError as { code?: unknown }).code || '').toLowerCase()
+              : '';
+          const canFallbackToBatch =
+            code.includes('unavailable') ||
+            code.includes('deadline-exceeded') ||
+            code.includes('aborted') ||
+            code.includes('failed-precondition') ||
+            msg.includes('client is offline') ||
+            msg.includes('unavailable') ||
+            msg.includes('failed to fetch') ||
+            msg.includes('timeout') ||
+            msg.includes('network');
+          if (canFallbackToBatch) {
+            result = await runBatchFallback();
+          } else {
+            throw txError;
+          }
+        }
+      }
 
       if (!result) {
         notify('info', 'This battery is already unreceived. No changes were made.');
@@ -4094,12 +4277,33 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       (t) => t.status === 'delivered' || deliverIds.has(t.id)
     );
 
+    const deliveredStatesByTicketId = new Map<
+      string,
+      Record<string, { handoverStatus: 'received'; paymentStatus: 'paid'; deliveredDate: string }>
+    >();
+    for (const ticket of ticketsToDeliver) {
+      deliveredStatesByTicketId.set(
+        ticket.id,
+        Object.fromEntries(
+          resolveChargingBatteries(ticket).map((battery) => [
+            battery.id,
+            {
+              handoverStatus: 'received' as const,
+              paymentStatus: 'paid' as const,
+              deliveredDate: today,
+            },
+          ])
+        )
+      );
+    }
+
     // Optimistic state update so UI transitions instantaneously to Full Overall Bill + RECEIVED stamp
     setChargingTickets((prev) =>
       prev.map((t) =>
         deliverIds.has(t.id)
           ? {
               ...t,
+              batteryStates: deliveredStatesByTicketId.get(t.id) || t.batteryStates,
               status: 'delivered',
               paymentStatus: 'paid',
               deliveredDate: today,
@@ -4111,7 +4315,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
     const batch = writeBatch(db);
     for (const ticket of ticketsToDeliver) {
+      const nextBatteryStates = deliveredStatesByTicketId.get(ticket.id);
       batch.update(doc(db, `shops/${uid}/charging`, ticket.id), {
+        ...(nextBatteryStates ? { batteryStates: nextBatteryStates } : {}),
         status: 'delivered',
         paymentStatus: 'paid',
         deliveredDate: today,
@@ -4549,16 +4755,35 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           skippedCount++;
           continue;
         }
+        const qty = clampNumber(Math.round(Number(trm.quantity) || 1), 1, 10000);
+        const price = clampNumber(Number(trm.price) || 0, 0, 100000000);
+        const unitPrice = clampNumber(
+          Number(trm.unitPrice) > 0 ? Number(trm.unitPrice) : price / qty,
+          0,
+          10000000
+        );
+        const receiptNo =
+          sanitizeId(trm.receiptNo || '', FIELD_LIMITS.receiptNo) ||
+          getTerminalReceiptNo({ id: cleanId });
         createOps.push({
           refPath: `shops/${uid}/terminalSales`,
           id: cleanId,
           data: {
             ownerId: uid,
+            receiptNo,
             saleDate: ensureValidDate(trm.saleDate),
             terminalName:
               sanitizeText(trm.terminalName || 'Battery Terminal', FIELD_LIMITS.terminalName) ||
               'Battery Terminal',
-            price: clampNumber(Number(trm.price) || 0, 0, 10000000),
+            quantity: qty,
+            unitPrice,
+            price,
+            customerName: sanitizeText(
+              trm.customerName || 'Walk-in Customer',
+              FIELD_LIMITS.customerName
+            ),
+            mobileNumber: sanitizeText(trm.mobileNumber || '', FIELD_LIMITS.mobileNumber),
+            notes: sanitizeText(trm.notes || '', FIELD_LIMITS.notes),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           },
@@ -4811,7 +5036,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           defaultTehzabRatePerLiter: clampNumber(
             Number(bp.defaultTehzabRatePerLiter ?? shopProfile.defaultTehzabRatePerLiter) || 120,
             0,
-            100000
+            1000000
           ),
           updatedAt: serverTimestamp(),
         });
@@ -4849,6 +5074,105 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       throw error;
     }
   };
+
+  const syncAndMergeAllData: ShopContextValue['syncAndMergeAllData'] = useCallback(
+    async (options) => {
+      if (mergeInFlightRef.current) return null;
+      const activeUser = auth.currentUser;
+      if (!activeUser || !activeUser.emailVerified) {
+        if (options?.manual) {
+          notify('error', 'Please sign in with a verified account first.');
+        }
+        return null;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        if (options?.manual) {
+          notify('error', 'Cannot merge cloud data while offline. Connect to the internet first.');
+        }
+        return null;
+      }
+
+      const uid = activeUser.uid;
+      mergeInFlightRef.current = true;
+      setMergeInProgress(true);
+      try {
+        await reconnectFirestoreNetwork().catch(() => {});
+        await flushPendingFirestoreWrites(5000).catch(() => {});
+
+        const localSources: MergeableCollectionsSnapshot[] = [];
+        if (preMergeLocalSnapRef.current.uid === uid && preMergeLocalSnapRef.current.snap) {
+          localSources.push(preMergeLocalSnapRef.current.snap);
+        }
+        const rolling = getRollingRecoverySnapshotData<MergeableCollectionsSnapshot>(uid);
+        if (rolling) localSources.push(rolling);
+
+        const result = await mergeAllSourcesIntoPrimaryCloud({
+          uid,
+          primaryDb: db,
+          secondaryDb: getSecondaryFirestoreDb(),
+          fallbackEmail: activeUser.email || '',
+          fallbackUsername: activeUser.displayName || 'Shop Owner',
+          localSnapshots: localSources,
+        });
+
+        await flushPendingFirestoreWrites(8000).catch(() => {});
+        try {
+          localStorage.setItem(`${DEVICE_MERGE_DONE_PREFIX}${uid}`, new Date().toISOString());
+        } catch {
+          // Ignore storage errors
+        }
+        setLastMergeSummary(result.summary);
+        setLastCloudSyncAt(new Date().toISOString());
+
+        if (result.importedCount > 0 || result.upgradedCount > 0 || result.profileMigrated) {
+          logIncident(
+            {
+              severity: 'info',
+              source: 'backup',
+              message: result.summary,
+            },
+            uid
+          );
+          notify('success', result.summary);
+        } else if (options?.manual) {
+          notify('info', result.summary);
+        }
+        return result;
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (options?.manual) {
+          notify('error', `Cloud sync merge failed: ${msg}`);
+        }
+        console.warn('Auto cross-device/database merge notice:', error);
+        return null;
+      } finally {
+        mergeInFlightRef.current = false;
+        setMergeInProgress(false);
+      }
+    },
+    [notify]
+  );
+
+  // Automatic one-time-per-device cross-DB & offline-cache safe merge when verified shop loads
+  useEffect(() => {
+    if (!user || !user.emailVerified || !shopProfile || shopProfile.ownerId !== user.uid) {
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const uid = user.uid;
+    let alreadyMergedOnDevice = false;
+    try {
+      alreadyMergedOnDevice = Boolean(localStorage.getItem(`${DEVICE_MERGE_DONE_PREFIX}${uid}`));
+    } catch {
+      alreadyMergedOnDevice = false;
+    }
+    if (alreadyMergedOnDevice) return;
+
+    const timer = window.setTimeout(() => {
+      void syncAndMergeAllData({ manual: false });
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [user, shopProfile?.ownerId, syncAndMergeAllData]);
 
   const clearLocalCacheAndResync = useCallback(async () => {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -5530,7 +5854,12 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       dataLoading,
       firestoreSyncStatus,
       firestoreSyncError,
+      cloudDatabaseId: PRIMARY_FIRESTORE_DATABASE_ID,
+      lastCloudSyncAt,
+      mergeInProgress,
+      lastMergeSummary,
       retryFirestoreSync,
+      syncAndMergeAllData,
       shopProfile,
       inventory,
       sales,
@@ -5636,7 +5965,11 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       dataLoading,
       firestoreSyncStatus,
       firestoreSyncError,
+      lastCloudSyncAt,
+      mergeInProgress,
+      lastMergeSummary,
       retryFirestoreSync,
+      syncAndMergeAllData,
       shopProfile,
       inventory,
       sales,

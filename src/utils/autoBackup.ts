@@ -2,7 +2,9 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
+  getDocsFromServer,
   query,
   where,
   Timestamp,
@@ -162,10 +164,12 @@ async function fetchOwnedCollection<T>(
   subcollection: string
 ): Promise<T[]> {
   const path = `shops/${uid}/${subcollection}`;
+  const ownedQuery = query(collection(db, path), where('ownerId', '==', uid));
   try {
-    const snap = await getDocs(
-      query(collection(db, path), where('ownerId', '==', uid))
-    );
+    const snap =
+      typeof navigator !== 'undefined' && navigator.onLine !== false
+        ? await getDocsFromServer(ownedQuery).catch(() => getDocs(ownedQuery))
+        : await getDocs(ownedQuery);
     return snap.docs.map((d) => {
       const normalized = normalizeFirestoreValue(d.data()) as Record<string, unknown>;
       return {
@@ -186,7 +190,11 @@ export async function fetchFreshFirestoreShopBackup(
   let shopProfile: ShopProfile | null = fallbackProfile ?? null;
 
   try {
-    const profileSnap = await getDoc(doc(db, 'shops', uid));
+    const profileRef = doc(db, 'shops', uid);
+    const profileSnap =
+      typeof navigator !== 'undefined' && navigator.onLine !== false
+        ? await getDocFromServer(profileRef).catch(() => getDoc(profileRef))
+        : await getDoc(profileRef);
     if (profileSnap.exists()) {
       shopProfile = normalizeFirestoreValue(profileSnap.data()) as ShopProfile;
     }
