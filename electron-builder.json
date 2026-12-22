@@ -1,0 +1,38 @@
+{
+  "appId": "com.almakkah.battery.pos",
+  "productName": "Al-Makkah Battery POS",
+  "copyright": "Copyright © Al-Makkah Battery & Solar System",
+  "directories": {
+    "output": "release",
+    "buildResources": "electron/assets"
+  },
+  "files": [
+    "dist/**/*",
+    "electron/**/*",
+    "firebase-applet-config.json",
+    "package.json"
+  ],
+  "win": {
+    "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      }
+    ],
+    "icon": "electron/assets/icon.ico",
+    "requestedExecutionLevel": "asInvoker",
+    "artifactName": "Al-Makkah-Battery-POS-Setup-${version}.exe"
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "Al-Makkah Battery POS",
+    "installerIcon": "electron/assets/icon.ico",
+    "uninstallerIcon": "electron/assets/icon.ico",
+    "installerHeaderIcon": "electron/assets/icon.ico",
+    "deleteAppDataOnUninstall": false
+  }
+}
