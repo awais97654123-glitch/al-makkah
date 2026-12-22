@@ -1,5 +1,6 @@
 import {
   collection,
+  disableNetwork,
   doc,
   getDoc,
   getDocFromCache,
@@ -139,45 +140,63 @@ async function fetchCollectionPreferServer<T extends { id: string }>(
 ): Promise<T[]> {
   const path = `shops/${uid}/${subcollection}`;
   const q = query(collection(targetDb, path), where('ownerId', '==', uid));
+  try {
+    const snap = await getDocsFromServer(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T);
+  } catch {
+    try {
+      const cacheSnap = await getDocsFromCache(q);
+      return cacheSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T);
+    } catch {
+      const snap = await getDocs(q);
+      return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T);
+    }
+  }
+}
+
+async function fetchCollectionCacheOnly<T extends { id: string }>(
+  targetDb: Firestore,
+  uid: string,
+  subcollection: string
+): Promise<T[]> {
+  const path = `shops/${uid}/${subcollection}`;
   const byId = new Map<string, T>();
   const addDocs = (docs: Array<{ id: string; data: () => Record<string, unknown> }>) => {
     for (const d of docs) {
       const raw = d.data() || {};
       const rowOwner = typeof raw.ownerId === 'string' ? raw.ownerId : '';
       if (rowOwner && rowOwner !== uid) continue;
-      if (!byId.has(d.id)) byId.set(d.id, { id: d.id, ...raw } as T);
-    }
-  };
-  try {
-    const snap = await getDocsFromServer(q);
-    addDocs(snap.docs as Array<{ id: string; data: () => Record<string, unknown> }>);
-  } catch {
-    try {
-      const cacheSnap = await getDocsFromCache(q);
-      addDocs(cacheSnap.docs as Array<{ id: string; data: () => Record<string, unknown> }>);
-    } catch {
-      try {
-        const snap = await getDocs(q);
-        addDocs(snap.docs as Array<{ id: string; data: () => Record<string, unknown> }>);
-      } catch {
-        // Continue with any unfiltered records already present in this device's cache.
+      if (!byId.has(d.id)) {
+        byId.set(d.id, { id: d.id, ...raw } as T);
       }
     }
-  }
-
+  };
   try {
     const unfiltered = await getDocsFromCache(collection(targetDb, path));
     addDocs(unfiltered.docs as Array<{ id: string; data: () => Record<string, unknown> }>);
   } catch {
-    // No unfiltered cached records for this subcollection.
+    // Try filtered cache query next
+  }
+  try {
+    const filtered = await getDocsFromCache(
+      query(collection(targetDb, path), where('ownerId', '==', uid))
+    );
+    addDocs(filtered.docs as Array<{ id: string; data: () => Record<string, unknown> }>);
+  } catch {
+    // No cached docs for this subcollection
   }
   return Array.from(byId.values());
 }
 
 async function fetchAllCollectionsFromDb(
   targetDb: Firestore,
-  uid: string
+  uid: string,
+  cacheOnly = false
 ): Promise<MergeableCollectionsSnapshot> {
+  if (cacheOnly) {
+    await disableNetwork(targetDb).catch(() => {});
+  }
+  const reader = cacheOnly ? fetchCollectionCacheOnly : fetchCollectionPreferServer;
   const [
     inventory,
     sales,
@@ -190,38 +209,49 @@ async function fetchAllCollectionsFromDb(
     barcodeItems,
     combinedBills,
   ] = await Promise.all([
-    fetchCollectionPreferServer<InventoryItem>(targetDb, uid, 'inventory'),
-    fetchCollectionPreferServer<BatterySale>(targetDb, uid, 'sales'),
-    fetchCollectionPreferServer<ChargingTicket>(targetDb, uid, 'charging'),
-    fetchCollectionPreferServer<BatteryReturn>(targetDb, uid, 'returns'),
-    fetchCollectionPreferServer<TehzabSale>(targetDb, uid, 'tehzabSales'),
-    fetchCollectionPreferServer<TerminalSale>(targetDb, uid, 'terminalSales'),
-    fetchCollectionPreferServer<ShopExpense>(targetDb, uid, 'expenses'),
-    fetchCollectionPreferServer<WarrantyClaim>(targetDb, uid, 'warrantyClaims'),
-    fetchCollectionPreferServer<ShopBarcodeItem>(targetDb, uid, 'barcodeItems'),
-    fetchCollectionPreferServer<CombinedBill>(targetDb, uid, 'combinedBills'),
+    reader<InventoryItem>(targetDb, uid, 'inventory'),
+    reader<BatterySale>(targetDb, uid, 'sales'),
+    reader<ChargingTicket>(targetDb, uid, 'charging'),
+    reader<BatteryReturn>(targetDb, uid, 'returns'),
+    reader<TehzabSale>(targetDb, uid, 'tehzabSales'),
+    reader<TerminalSale>(targetDb, uid, 'terminalSales'),
+    reader<ShopExpense>(targetDb, uid, 'expenses'),
+    reader<WarrantyClaim>(targetDb, uid, 'warrantyClaims'),
+    reader<ShopBarcodeItem>(targetDb, uid, 'barcodeItems'),
+    reader<CombinedBill>(targetDb, uid, 'combinedBills'),
   ]);
 
   let shopProfile: ShopProfile | null = null;
-  try {
-    const profSnap = await getDocFromServer(doc(targetDb, 'shops', uid));
-    if (profSnap.exists()) {
-      shopProfile = profSnap.data() as ShopProfile;
-    }
-  } catch {
+  if (cacheOnly) {
     try {
       const cachedProf = await getDocFromCache(doc(targetDb, 'shops', uid));
       if (cachedProf.exists()) {
         shopProfile = cachedProf.data() as ShopProfile;
       }
     } catch {
+      // Ignore cache miss on secondary DB
+    }
+  } else {
+    try {
+      const profSnap = await getDocFromServer(doc(targetDb, 'shops', uid));
+      if (profSnap.exists()) {
+        shopProfile = profSnap.data() as ShopProfile;
+      }
+    } catch {
       try {
-        const profSnap = await getDoc(doc(targetDb, 'shops', uid));
-        if (profSnap.exists()) {
-          shopProfile = profSnap.data() as ShopProfile;
+        const cachedProf = await getDocFromCache(doc(targetDb, 'shops', uid));
+        if (cachedProf.exists()) {
+          shopProfile = cachedProf.data() as ShopProfile;
         }
       } catch {
-        // Ignore profile read failures
+        try {
+          const profSnap = await getDoc(doc(targetDb, 'shops', uid));
+          if (profSnap.exists()) {
+            shopProfile = profSnap.data() as ShopProfile;
+          }
+        } catch {
+          // Ignore profile read failures
+        }
       }
     }
   }
@@ -246,16 +276,12 @@ export async function probeSecondaryShopProfile(
   uid: string
 ): Promise<ShopProfile | null> {
   if (!secondaryDb) return null;
+  await disableNetwork(secondaryDb).catch(() => {});
   try {
-    const serverProfile = await getDocFromServer(doc(secondaryDb, 'shops', uid));
-    if (serverProfile.exists()) return serverProfile.data() as ShopProfile;
+    const cached = await getDocFromCache(doc(secondaryDb, 'shops', uid));
+    if (cached.exists()) return cached.data() as ShopProfile;
   } catch {
-    try {
-      const cached = await getDocFromCache(doc(secondaryDb, 'shops', uid));
-      if (cached.exists()) return cached.data() as ShopProfile;
-    } catch {
-      return null;
-    }
+    return null;
   }
   return null;
 }
@@ -310,13 +336,13 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
 }): Promise<CloudMergeResult> {
   const { uid, primaryDb, secondaryDb, fallbackEmail, fallbackUsername, localSnapshots } = params;
 
-  const primaryData = await fetchAllCollectionsFromDb(primaryDb, uid);
+  const primaryData = await fetchAllCollectionsFromDb(primaryDb, uid, false);
   const sources: MergeableCollectionsSnapshot[] = [];
   let secondaryDbReachable = false;
 
   if (secondaryDb) {
     try {
-      const secondaryCachedData = await fetchAllCollectionsFromDb(secondaryDb, uid);
+      const secondaryCachedData = await fetchAllCollectionsFromDb(secondaryDb, uid, true);
       secondaryDbReachable = true;
       sources.push(secondaryCachedData);
     } catch {
@@ -346,7 +372,7 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
         importedCount: 0,
         upgradedCount: 0,
         skippedCount: 0,
-        failedCount: 1,
+        failedCount: 0,
         profileMigrated: false,
         secondaryDbReachable,
         summary: 'No shop profile found to initialize merge.',

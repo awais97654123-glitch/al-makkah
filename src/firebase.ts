@@ -2,6 +2,7 @@ import { getApp, getApps, initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
   clearIndexedDbPersistence,
+  disableNetwork,
   doc,
   enableNetwork,
   getDocFromServer,
@@ -72,6 +73,9 @@ export function getSecondaryFirestoreDb(): Firestore | null {
   if (!secondaryDbInstance) {
     try {
       secondaryDbInstance = createFirestoreClientForDatabase(LEGACY_FIRESTORE_DATABASE_ID);
+      // Legacy DB (e.g. `(default)`) may not exist on cloud server; force cache-only offline mode
+      // so SDK reads persisted IndexedDB records & pending mutations immediately without server rejection.
+      void disableNetwork(secondaryDbInstance).catch(() => {});
     } catch {
       return null;
     }
