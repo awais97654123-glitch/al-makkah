@@ -258,7 +258,17 @@ async function fetchAllCollectionsFromDb(
     reader<WarrantyClaim>(targetDb, uid, 'warrantyClaims'),
     reader<ShopBarcodeItem>(targetDb, uid, 'barcodeItems'),
     reader<CombinedBill>(targetDb, uid, 'combinedBills'),
-    reader<KhataEntry>(targetDb, uid, 'khata'),
+    reader<KhataEntry>(targetDb, uid, 'khata').catch((err: unknown) => {
+      const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+      if (
+        (err as { code?: string } | null)?.code === 'permission-denied' ||
+        msg.includes('missing or insufficient permissions') ||
+        msg.includes('permission-denied')
+      ) {
+        return [] as KhataEntry[];
+      }
+      throw err;
+    }),
   ]);
 
   let shopProfile: ShopProfile | null = null;

@@ -258,6 +258,67 @@ function writeWarmCache(snapshot: WarmCacheSnapshot | null) {
   }
 }
 
+const KHATA_LOCAL_STORE_PREFIX = 'al_makka_khata_local_v1_';
+
+function isPermissionDeniedError(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code;
+  if (code === 'permission-denied') return true;
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  return (
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('permission-denied') ||
+    msg.includes('permission denied')
+  );
+}
+
+function reviveTimestamp(value: unknown): Timestamp | undefined {
+  if (!value) return undefined;
+  if (typeof (value as Timestamp).toMillis === 'function') return value as Timestamp;
+  if (typeof value === 'object') {
+    const raw = value as { seconds?: number; nanoseconds?: number };
+    if (typeof raw.seconds === 'number' && Number.isFinite(raw.seconds)) {
+      return new Timestamp(raw.seconds, Number(raw.nanoseconds) || 0);
+    }
+  }
+  if (typeof value === 'string') {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms)) return Timestamp.fromMillis(ms);
+  }
+  return undefined;
+}
+
+function readLocalKhataEntries(uid: string): KhataEntry[] {
+  try {
+    const raw = localStorage.getItem(`${KHATA_LOCAL_STORE_PREFIX}${uid.replace(/[^a-zA-Z0-9_-]/g, '')}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is KhataEntry => Boolean(item && typeof item === 'object' && 'id' in item))
+      .filter((item) => !item.ownerId || item.ownerId === uid)
+      .map((item) => ({
+        ...item,
+        ownerId: uid,
+        payments: Array.isArray(item.payments) ? item.payments : [],
+        createdAt: reviveTimestamp(item.createdAt),
+        updatedAt: reviveTimestamp(item.updatedAt),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalKhataEntries(uid: string, entries: KhataEntry[]) {
+  try {
+    localStorage.setItem(
+      `${KHATA_LOCAL_STORE_PREFIX}${uid.replace(/[^a-zA-Z0-9_-]/g, '')}`,
+      JSON.stringify(entries)
+    );
+  } catch {
+    // Ignore storage quota errors silently
+  }
+}
+
 function sortByCreatedAtDesc<T extends { createdAt?: Timestamp }>(items: T[]): T[] {
   return [...items].sort((a, b) => {
     const aMs =
@@ -756,9 +817,20 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const [combinedBills, setCombinedBills] = useState<CombinedBill[]>(
     initialWarm?.combinedBills ?? []
   );
-  const [khataEntries, setKhataEntries] = useState<KhataEntry[]>(
-    initialWarm?.khataEntries ?? []
-  );
+  const [khataEntries, setKhataEntries] = useState<KhataEntry[]>(() => {
+    const uid = initialWarm?.uid;
+    const local = uid ? readLocalKhataEntries(uid) : [];
+    const warm = initialWarm?.khataEntries ?? [];
+    if (local.length === 0) return warm;
+    const byId = new Map<string, KhataEntry>();
+    for (const k of warm) byId.set(k.id, k);
+    for (const k of local) byId.set(k.id, k);
+    return sortByCreatedAtDesc(Array.from(byId.values()));
+  });
+  const khataEntriesRef = React.useRef<KhataEntry[]>(khataEntries);
+  khataEntriesRef.current = khataEntries;
+  const khataRulesWarnedRef = React.useRef(false);
+  const khataLocalUploadedRef = React.useRef<Set<string>>(new Set());
   const [pendingScannedBarcodes, setPendingScannedBarcodes] = useState<ShopBarcodeItem[]>([]);
   const pendingScannedRef = React.useRef<ShopBarcodeItem[]>([]);
   const [activityLogs, setActivityLogs] = useState<ShopActivityLog[]>([]);
@@ -1621,13 +1693,75 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       { includeMetadataChanges: true },
       (snapshot) => {
         reportSyncSnapshot('khata', snapshot.metadata, generation);
-        const items = snapshot.docs.map((d) => ({
+        const cloudItems = snapshot.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<KhataEntry, 'id'>),
         }));
-        setKhataEntries(sortByCreatedAtDesc(items));
+        const cloudIds = new Set(cloudItems.map((k) => k.id));
+        const localSaved = readLocalKhataEntries(uid);
+
+        // If any entries were saved locally while Firestore rules were pending deploy,
+        // merge them visibly and auto-upload them once cloud access succeeds.
+        const unsyncedLocal = localSaved.filter((k) => !cloudIds.has(k.id));
+        if (unsyncedLocal.length > 0 && !snapshot.metadata.fromCache) {
+          for (const localItem of unsyncedLocal) {
+            if (khataLocalUploadedRef.current.has(localItem.id)) continue;
+            khataLocalUploadedRef.current.add(localItem.id);
+            setDoc(doc(db, khataPath, localItem.id), {
+              ownerId: uid,
+              receiptNo: localItem.receiptNo,
+              billDate: localItem.billDate,
+              customerName: localItem.customerName,
+              mobileNumber: localItem.mobileNumber || '',
+              sourceType: localItem.sourceType || 'manual',
+              linkedDocId: localItem.linkedDocId || '',
+              linkedReceiptNo: localItem.linkedReceiptNo || '',
+              itemSummary: localItem.itemSummary || 'Credit Bill',
+              totalAmount: localItem.totalAmount,
+              paidAmount: localItem.paidAmount,
+              remainingAmount: localItem.remainingAmount,
+              status: localItem.status,
+              payments: Array.isArray(localItem.payments) ? localItem.payments.slice(-50) : [],
+              notes: localItem.notes || '',
+              clearedDate: localItem.clearedDate || '',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }).catch(() => {
+              khataLocalUploadedRef.current.delete(localItem.id);
+            });
+          }
+        }
+
+        const merged = sortByCreatedAtDesc([...cloudItems, ...unsyncedLocal]);
+        setKhataEntries(merged);
+        writeLocalKhataEntries(uid, merged);
       },
       (error) => {
+        if (isPermissionDeniedError(error)) {
+          // Keep the entire POS app running cleanly even if firestore.rules for /khata
+          // haven't been published yet in Firebase Console. Fall back to local Khata storage.
+          console.warn(
+            `Khata cloud sync waiting for published firestore.rules (${khataPath}): using local Khata storage.`
+          );
+          syncErrorsRef.current.delete('khata');
+          reportSyncSnapshot(
+            'khata',
+            { fromCache: true, hasPendingWrites: false } as SnapshotMetadata,
+            generation
+          );
+          const localOnly = readLocalKhataEntries(uid);
+          if (localOnly.length > 0) {
+            setKhataEntries(sortByCreatedAtDesc(localOnly));
+          }
+          if (!khataRulesWarnedRef.current) {
+            khataRulesWarnedRef.current = true;
+            notify(
+              'info',
+              'Khata filhaal is device par save ho raha hai. All-PC sync ke liye Firebase Console mein updated firestore.rules publish karein.'
+            );
+          }
+          return;
+        }
         reportSyncError('khata', error, generation);
         captureFirestoreError(error, OperationType.LIST, khataPath);
       }
@@ -4550,11 +4684,30 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       updatedAt: Timestamp.now(),
     };
 
-    setKhataEntries((prev) => [optimisticEntry, ...prev.filter((k) => k.id !== khataId)]);
+    setKhataEntries((prev) => {
+      const next = [optimisticEntry, ...prev.filter((k) => k.id !== khataId)];
+      writeLocalKhataEntries(uid, next);
+      return next;
+    });
 
     const path = `shops/${uid}/khata/${khataId}`;
     setDoc(doc(db, `shops/${uid}/khata`, khataId), payload).catch((error) => {
-      setKhataEntries((prev) => prev.filter((k) => k.id !== khataId));
+      if (isPermissionDeniedError(error)) {
+        // Keep entry safely saved on this device until firestore.rules are published.
+        if (!khataRulesWarnedRef.current) {
+          khataRulesWarnedRef.current = true;
+          notify(
+            'info',
+            'Khata entry is device par save ho gayi hai. All-PC cloud sync ke liye Firebase Console mein updated firestore.rules publish karein.'
+          );
+        }
+        return;
+      }
+      setKhataEntries((prev) => {
+        const next = prev.filter((k) => k.id !== khataId);
+        writeLocalKhataEntries(uid, next);
+        return next;
+      });
       captureFirestoreError(error, OperationType.CREATE, path);
       notify('error', 'Failed to save Khata entry to cloud. Please check connection.');
     });
@@ -4613,7 +4766,11 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       updatedAt: Timestamp.now(),
     };
 
-    setKhataEntries((prev) => prev.map((k) => (k.id === target.id ? updatedEntry : k)));
+    setKhataEntries((prev) => {
+      const next = prev.map((k) => (k.id === target.id ? updatedEntry : k));
+      writeLocalKhataEntries(uid, next);
+      return next;
+    });
 
     const path = `shops/${uid}/khata/${target.id}`;
     updateDoc(doc(db, `shops/${uid}/khata`, target.id), {
@@ -4624,7 +4781,14 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       clearedDate: nextClearedDate,
       updatedAt: serverTimestamp(),
     }).catch((error) => {
-      setKhataEntries((prev) => prev.map((k) => (k.id === target.id ? target : k)));
+      if (isPermissionDeniedError(error)) {
+        return;
+      }
+      setKhataEntries((prev) => {
+        const next = prev.map((k) => (k.id === target.id ? target : k));
+        writeLocalKhataEntries(uid, next);
+        return next;
+      });
       captureFirestoreError(error, OperationType.UPDATE, path);
       notify('error', 'Failed to update Khata payment in cloud.');
     });
@@ -4728,11 +4892,19 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
     if (updatedById.size === 0) return { settledCount: 0, appliedAmount: 0 };
 
-    const previousSnapshot = khataEntries;
-    setKhataEntries((prev) => prev.map((k) => updatedById.get(k.id) || k));
+    const previousSnapshot = khataEntriesRef.current;
+    setKhataEntries((prev) => {
+      const next = prev.map((k) => updatedById.get(k.id) || k);
+      writeLocalKhataEntries(uid, next);
+      return next;
+    });
 
     batch.commit().catch((error) => {
+      if (isPermissionDeniedError(error)) {
+        return;
+      }
       setKhataEntries(previousSnapshot);
+      writeLocalKhataEntries(uid, previousSnapshot);
       captureFirestoreError(error, OperationType.WRITE, `shops/${uid}/khata`);
       notify('error', 'Failed to settle Khata bills in cloud.');
     });
@@ -4768,13 +4940,15 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       target.itemSummary;
     const nextNotes = sanitizeText(input.notes ?? target.notes, FIELD_LIMITS.notes);
 
-    setKhataEntries((prev) =>
-      prev.map((k) =>
+    setKhataEntries((prev) => {
+      const next = prev.map((k) =>
         k.id === khataId
           ? { ...k, customerName: nextCustomer, mobileNumber: nextMobile, itemSummary: nextSummary, notes: nextNotes, updatedAt: Timestamp.now() }
           : k
-      )
-    );
+      );
+      writeLocalKhataEntries(uid, next);
+      return next;
+    });
 
     updateDoc(doc(db, `shops/${uid}/khata`, khataId), {
       customerName: nextCustomer,
@@ -4783,7 +4957,14 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       notes: nextNotes,
       updatedAt: serverTimestamp(),
     }).catch((error) => {
-      setKhataEntries((prev) => prev.map((k) => (k.id === khataId ? target : k)));
+      if (isPermissionDeniedError(error)) {
+        return;
+      }
+      setKhataEntries((prev) => {
+        const next = prev.map((k) => (k.id === khataId ? target : k));
+        writeLocalKhataEntries(uid, next);
+        return next;
+      });
       captureFirestoreError(error, OperationType.UPDATE, `shops/${uid}/khata/${khataId}`);
       notify('error', 'Failed to update Khata entry.');
     });
@@ -4803,10 +4984,21 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const uid = activeUser.uid;
     const target = khataEntries.find((k) => k.id === khataId);
     if (!target) return;
-    setKhataEntries((prev) => prev.filter((k) => k.id !== khataId));
+    setKhataEntries((prev) => {
+      const next = prev.filter((k) => k.id !== khataId);
+      writeLocalKhataEntries(uid, next);
+      return next;
+    });
 
     deleteDoc(doc(db, `shops/${uid}/khata`, khataId)).catch((error) => {
-      setKhataEntries((prev) => [target, ...prev]);
+      if (isPermissionDeniedError(error)) {
+        return;
+      }
+      setKhataEntries((prev) => {
+        const next = [target, ...prev];
+        writeLocalKhataEntries(uid, next);
+        return next;
+      });
       captureFirestoreError(error, OperationType.DELETE, `shops/${uid}/khata/${khataId}`);
       notify('error', 'Failed to delete Khata entry.');
     });
