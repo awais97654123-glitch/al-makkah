@@ -133,25 +133,56 @@ function buildPaymentSplitFields(rec: {
   return out;
 }
 
-async function fetchCollectionPreferServer<T extends { id: string }>(
+function buildCollidingReceiptSuffix(cleanId: string): string {
+  const alnum = cleanId.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+  return alnum.slice(-4) || 'X1';
+}
+
+function resolveUniqueReceiptNo(
+  desired: string,
+  cleanId: string,
+  usedKeys: Set<string>,
+  prefix: 'POS' | 'AMB' | 'CHG' | 'RET' | 'TZB' | 'WRN'
+): string {
+  const base = buildValidReceiptNo(desired, prefix);
+  if (!usedKeys.has(safeReceiptKey(base))) {
+    return base;
+  }
+  const suffix = `-M${buildCollidingReceiptSuffix(cleanId)}`;
+  const candidate = `${base.slice(0, Math.max(1, FIELD_LIMITS.receiptNo - suffix.length))}${suffix}`;
+  if (!usedKeys.has(safeReceiptKey(candidate))) {
+    return candidate;
+  }
+  const fallback = buildValidReceiptNo('', prefix);
+  return fallback;
+}
+
+function normalizeFingerprintText(value: unknown): string {
+  return String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function makeBillFingerprint(
+  receiptNo: string,
+  date: string,
+  customerName: string,
+  amount: number
+): string {
+  const roundedAmount = Number.isFinite(amount) ? Math.round(amount * 100) : 0;
+  return `${safeReceiptKey(receiptNo)}|${normalizeFingerprintText(date)}|${normalizeFingerprintText(customerName)}|${roundedAmount}`;
+}
+
+async function fetchCollectionStrictServer<T extends { id: string }>(
   targetDb: Firestore,
   uid: string,
   subcollection: string
 ): Promise<T[]> {
   const path = `shops/${uid}/${subcollection}`;
   const q = query(collection(targetDb, path), where('ownerId', '==', uid));
-  try {
-    const snap = await getDocsFromServer(q);
-    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T);
-  } catch {
-    try {
-      const cacheSnap = await getDocsFromCache(q);
-      return cacheSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T);
-    } catch {
-      const snap = await getDocs(q);
-      return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T);
-    }
-  }
+  const snap = await getDocsFromServer(q);
+  return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as T);
 }
 
 async function fetchCollectionCacheOnly<T extends { id: string }>(
@@ -191,12 +222,12 @@ async function fetchCollectionCacheOnly<T extends { id: string }>(
 async function fetchAllCollectionsFromDb(
   targetDb: Firestore,
   uid: string,
-  cacheOnly = false
+  mode: 'server' | 'cache' | 'cache-offline'
 ): Promise<MergeableCollectionsSnapshot> {
-  if (cacheOnly) {
+  if (mode === 'cache-offline') {
     await disableNetwork(targetDb).catch(() => {});
   }
-  const reader = cacheOnly ? fetchCollectionCacheOnly : fetchCollectionPreferServer;
+  const reader = mode === 'server' ? fetchCollectionStrictServer : fetchCollectionCacheOnly;
   const [
     inventory,
     sales,
@@ -222,37 +253,21 @@ async function fetchAllCollectionsFromDb(
   ]);
 
   let shopProfile: ShopProfile | null = null;
-  if (cacheOnly) {
+  if (mode !== 'server') {
     try {
       const cachedProf = await getDocFromCache(doc(targetDb, 'shops', uid));
       if (cachedProf.exists()) {
         shopProfile = cachedProf.data() as ShopProfile;
       }
     } catch {
-      // Ignore cache miss on secondary DB
+      // Ignore cache miss
     }
   } else {
-    try {
-      const profSnap = await getDocFromServer(doc(targetDb, 'shops', uid));
-      if (profSnap.exists()) {
-        shopProfile = profSnap.data() as ShopProfile;
-      }
-    } catch {
-      try {
-        const cachedProf = await getDocFromCache(doc(targetDb, 'shops', uid));
-        if (cachedProf.exists()) {
-          shopProfile = cachedProf.data() as ShopProfile;
-        }
-      } catch {
-        try {
-          const profSnap = await getDoc(doc(targetDb, 'shops', uid));
-          if (profSnap.exists()) {
-            shopProfile = profSnap.data() as ShopProfile;
-          }
-        } catch {
-          // Ignore profile read failures
-        }
-      }
+    const profSnap = await getDocFromServer(doc(targetDb, 'shops', uid)).catch(() =>
+      getDoc(doc(targetDb, 'shops', uid))
+    );
+    if (profSnap.exists()) {
+      shopProfile = profSnap.data() as ShopProfile;
     }
   }
 
@@ -336,13 +351,22 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
 }): Promise<CloudMergeResult> {
   const { uid, primaryDb, secondaryDb, fallbackEmail, fallbackUsername, localSnapshots } = params;
 
-  const primaryData = await fetchAllCollectionsFromDb(primaryDb, uid, false);
+  // Fetch authoritative cloud state from server; throw if unreachable so we never treat stale cache as cloud state
+  const primaryData = await fetchAllCollectionsFromDb(primaryDb, uid, 'server');
   const sources: MergeableCollectionsSnapshot[] = [];
   let secondaryDbReachable = false;
 
+  // Rescue any offline/unsynced/cached docs still sitting in this device's primary IndexedDB cache
+  try {
+    const primaryLocalCache = await fetchAllCollectionsFromDb(primaryDb, uid, 'cache');
+    sources.push(primaryLocalCache);
+  } catch {
+    // Non-fatal if IndexedDB cache is unavailable
+  }
+
   if (secondaryDb) {
     try {
-      const secondaryCachedData = await fetchAllCollectionsFromDb(secondaryDb, uid, true);
+      const secondaryCachedData = await fetchAllCollectionsFromDb(secondaryDb, uid, 'cache-offline');
       secondaryDbReachable = true;
       sources.push(secondaryCachedData);
     } catch {
@@ -383,17 +407,37 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
   const seenInvIds = new Set((primaryData.inventory || []).map((i) => i.id));
   const seenSaleIds = new Set((primaryData.sales || []).map((s) => s.id));
   const seenSaleReceipts = new Set((primaryData.sales || []).map((s) => safeReceiptKey(s.receiptNo)).filter(Boolean));
+  const seenSaleFingerprints = new Set(
+    (primaryData.sales || []).map((s) =>
+      makeBillFingerprint(s.receiptNo, s.saleDate, s.customerName, Number(s.totalAmount) || 0)
+    )
+  );
   const seenChgById = new Map((primaryData.chargingTickets || []).map((c) => [c.id, c]));
   const seenChgReceipts = new Set(
     (primaryData.chargingTickets || []).map((c) => safeReceiptKey(c.receiptNo)).filter(Boolean)
+  );
+  const seenChgFingerprints = new Set(
+    (primaryData.chargingTickets || []).map((c) =>
+      makeBillFingerprint(c.receiptNo, c.dropDate, c.customerName, Number(c.amount) || 0)
+    )
   );
   const seenRetIds = new Set((primaryData.returns || []).map((r) => r.id));
   const seenRetReceipts = new Set(
     (primaryData.returns || []).map((r) => safeReceiptKey(r.receiptNo)).filter(Boolean)
   );
+  const seenRetFingerprints = new Set(
+    (primaryData.returns || []).map((r) =>
+      makeBillFingerprint(r.receiptNo, r.returnDate, r.customerName, Number(r.refundAmount) || 0)
+    )
+  );
   const seenTzbIds = new Set((primaryData.tehzabSales || []).map((t) => t.id));
   const seenTzbReceipts = new Set(
     (primaryData.tehzabSales || []).map((t) => safeReceiptKey(t.receiptNo)).filter(Boolean)
+  );
+  const seenTzbFingerprints = new Set(
+    (primaryData.tehzabSales || []).map((t) =>
+      makeBillFingerprint(t.receiptNo, t.saleDate, t.customerName, Number(t.totalAmount) || 0)
+    )
   );
   const seenTermIds = new Set((primaryData.terminalSales || []).map((t) => t.id));
   const seenExpIds = new Set((primaryData.expenses || []).map((e) => e.id));
@@ -404,6 +448,11 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
   const seenCombinedIds = new Set((primaryData.combinedBills || []).map((b) => b.id));
   const seenCombinedReceipts = new Set(
     (primaryData.combinedBills || []).map((b) => safeReceiptKey(b.receiptNo)).filter(Boolean)
+  );
+  const seenCombinedFingerprints = new Set(
+    (primaryData.combinedBills || []).map((b) =>
+      makeBillFingerprint(b.receiptNo, b.billDate, b.customerName, Number(b.totalAmount) || 0)
+    )
   );
   const seenClaimIds = new Set((primaryData.warrantyClaims || []).map((w) => w.id));
   const seenClaimReceipts = new Set(
@@ -455,14 +504,20 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
     for (const sale of src.sales || []) {
       if (sale.ownerId && sale.ownerId !== uid) continue;
       const cleanId = sanitizeId(sale.id || '') || generateDocId('sale');
-      const receiptNo = buildValidReceiptNo(sale.receiptNo, 'AMB');
-      const rKey = safeReceiptKey(receiptNo);
-      if (seenSaleIds.has(cleanId) || (rKey && seenSaleReceipts.has(rKey))) {
+      const saleDate = ensureValidDate(sale.saleDate);
+      const customerName = sanitizeText(sale.customerName || 'Customer', FIELD_LIMITS.customerName) || 'Customer';
+      const totalAmount = clampNumber(Number(sale.totalAmount) || 0, 0, 100000000);
+      const rawReceipt = buildValidReceiptNo(sale.receiptNo, 'AMB');
+      const fp = makeBillFingerprint(rawReceipt, saleDate, customerName, totalAmount);
+      if (seenSaleIds.has(cleanId) || seenSaleFingerprints.has(fp)) {
         skippedCount++;
         continue;
       }
+      const receiptNo = resolveUniqueReceiptNo(rawReceipt, cleanId, seenSaleReceipts, 'AMB');
+      const rKey = safeReceiptKey(receiptNo);
       seenSaleIds.add(cleanId);
       if (rKey) seenSaleReceipts.add(rKey);
+      seenSaleFingerprints.add(fp);
       const safeWarrantyStatus =
         sale.warrantyStatus === 'active' || sale.warrantyStatus === 'none'
           ? { warrantyStatus: sale.warrantyStatus }
@@ -543,14 +598,20 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
         continue;
       }
 
-      const receiptNo = buildValidReceiptNo(chg.receiptNo, 'CHG');
-      const rKey = safeReceiptKey(receiptNo);
-      if (rKey && seenChgReceipts.has(rKey)) {
+      const chgDropDate = ensureValidDate(chg.dropDate);
+      const chgCustomerName = sanitizeText(chg.customerName || 'Customer', FIELD_LIMITS.customerName) || 'Customer';
+      const chgAmount = clampNumber(Number(chg.amount) || 0, 0, 100000000);
+      const rawChgReceipt = buildValidReceiptNo(chg.receiptNo, 'CHG');
+      const chgFp = makeBillFingerprint(rawChgReceipt, chgDropDate, chgCustomerName, chgAmount);
+      if (seenChgFingerprints.has(chgFp)) {
         skippedCount++;
         continue;
       }
+      const receiptNo = resolveUniqueReceiptNo(rawChgReceipt, cleanId, seenChgReceipts, 'CHG');
+      const rKey = safeReceiptKey(receiptNo);
       seenChgById.set(cleanId, chg);
       if (rKey) seenChgReceipts.add(rKey);
+      seenChgFingerprints.add(chgFp);
 
       const paymentStatus: PaymentStatus =
         targetStatus === 'delivered' || chg.paymentStatus === 'paid' ? 'paid' : 'pending';
@@ -634,14 +695,20 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
     for (const ret of src.returns || []) {
       if (ret.ownerId && ret.ownerId !== uid) continue;
       const cleanId = sanitizeId(ret.id || '') || generateDocId('ret');
-      const receiptNo = buildValidReceiptNo(ret.receiptNo, 'RET');
-      const rKey = safeReceiptKey(receiptNo);
-      if (seenRetIds.has(cleanId) || (rKey && seenRetReceipts.has(rKey))) {
+      const retDate = ensureValidDate(ret.returnDate);
+      const retCustomerName = sanitizeText(ret.customerName || 'Customer', FIELD_LIMITS.customerName) || 'Customer';
+      const retRefund = clampNumber(Number(ret.refundAmount) || 0, 0, 100000000);
+      const rawRetReceipt = buildValidReceiptNo(ret.receiptNo, 'RET');
+      const retFp = makeBillFingerprint(rawRetReceipt, retDate, retCustomerName, retRefund);
+      if (seenRetIds.has(cleanId) || seenRetFingerprints.has(retFp)) {
         skippedCount++;
         continue;
       }
+      const receiptNo = resolveUniqueReceiptNo(rawRetReceipt, cleanId, seenRetReceipts, 'RET');
+      const rKey = safeReceiptKey(receiptNo);
       seenRetIds.add(cleanId);
       if (rKey) seenRetReceipts.add(rKey);
+      seenRetFingerprints.add(retFp);
       const safeType = validReturnTypes.includes(ret.returnType) ? ret.returnType : 'warranty_claim';
       createOps.push({
         refPath: `shops/${uid}/returns`,
@@ -672,14 +739,20 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
     for (const tzb of src.tehzabSales || []) {
       if (tzb.ownerId && tzb.ownerId !== uid) continue;
       const cleanId = sanitizeId(tzb.id || '') || generateDocId('tzb');
-      const receiptNo = buildValidReceiptNo(tzb.receiptNo, 'TZB');
-      const rKey = safeReceiptKey(receiptNo);
-      if (seenTzbIds.has(cleanId) || (rKey && seenTzbReceipts.has(rKey))) {
+      const tzbDate = ensureValidDate(tzb.saleDate);
+      const tzbCustomerName = sanitizeText(tzb.customerName || 'Walk-in Customer', FIELD_LIMITS.customerName) || 'Walk-in Customer';
+      const tzbTotal = clampNumber(Number(tzb.totalAmount) || 0, 0, 100000000);
+      const rawTzbReceipt = buildValidReceiptNo(tzb.receiptNo, 'TZB');
+      const tzbFp = makeBillFingerprint(rawTzbReceipt, tzbDate, tzbCustomerName, tzbTotal);
+      if (seenTzbIds.has(cleanId) || seenTzbFingerprints.has(tzbFp)) {
         skippedCount++;
         continue;
       }
+      const receiptNo = resolveUniqueReceiptNo(rawTzbReceipt, cleanId, seenTzbReceipts, 'TZB');
+      const rKey = safeReceiptKey(receiptNo);
       seenTzbIds.add(cleanId);
       if (rKey) seenTzbReceipts.add(rKey);
+      seenTzbFingerprints.add(tzbFp);
       const safeType = validTzbTypes.includes(tzb.productType) ? tzb.productType : 'tehzab';
       createOps.push({
         refPath: `shops/${uid}/tehzabSales`,
@@ -805,14 +878,20 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
       if (cb.ownerId && cb.ownerId !== uid) continue;
       if (!Array.isArray(cb.items) || cb.items.length === 0) continue;
       const cleanId = sanitizeId(cb.id || '') || generateDocId('pos');
-      const receiptNo = buildValidReceiptNo(cb.receiptNo, 'POS');
-      const rKey = safeReceiptKey(receiptNo);
-      if (seenCombinedIds.has(cleanId) || (rKey && seenCombinedReceipts.has(rKey))) {
+      const cbDate = ensureValidDate(cb.billDate);
+      const cbCustomerName = sanitizeText(cb.customerName || 'Walk-in Customer', FIELD_LIMITS.customerName) || 'Walk-in Customer';
+      const cbTotal = clampNumber(Number(cb.totalAmount) || 0, 0, 100000000);
+      const rawCbReceipt = buildValidReceiptNo(cb.receiptNo, 'POS');
+      const cbFp = makeBillFingerprint(rawCbReceipt, cbDate, cbCustomerName, cbTotal);
+      if (seenCombinedIds.has(cleanId) || seenCombinedFingerprints.has(cbFp)) {
         skippedCount++;
         continue;
       }
+      const receiptNo = resolveUniqueReceiptNo(rawCbReceipt, cleanId, seenCombinedReceipts, 'POS');
+      const rKey = safeReceiptKey(receiptNo);
       seenCombinedIds.add(cleanId);
       if (rKey) seenCombinedReceipts.add(rKey);
+      seenCombinedFingerprints.add(cbFp);
       const safeItems = cb.items.slice(0, 30).map((it) => ({
         barcodeCode: sanitizeText(it.barcodeCode || '', FIELD_LIMITS.barcodeCode),
         category: validCats.includes(it.category) ? it.category : 'selling',

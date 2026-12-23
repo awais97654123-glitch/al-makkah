@@ -215,9 +215,22 @@ function readWarmCacheForUid(uid: string): WarmCacheSnapshot | null {
   }
 }
 
+function readLegacyWarmCacheForUid(uid: string): WarmCacheSnapshot | null {
+  try {
+    const raw = localStorage.getItem(LEGACY_WARM_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as WarmCacheSnapshot;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const matchesUid = parsed.uid === uid || (!parsed.uid && parsed.shopProfile?.ownerId === uid);
+    if (!matchesUid) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 function readWarmCache(): WarmCacheSnapshot | null {
   try {
-    localStorage.removeItem(LEGACY_WARM_CACHE_KEY);
     const lastUid = localStorage.getItem(LAST_UID_KEY);
     if (!lastUid) return null;
     return readWarmCacheForUid(lastUid);
@@ -732,6 +745,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const localFolderWorkerRef = React.useRef<LocalFolderSyncWorker | null>(null);
   const lastLocalFolderSyncedSignatureRef = React.useRef<string>('');
   const observedAuthUidRef = React.useRef<string | null>(initialWarm?.uid ?? null);
+  const syncAndMergeRef = React.useRef<((options?: { manual?: boolean }) => Promise<CloudMergeResult | null>) | null>(null);
   const syncGenerationRef = React.useRef(0);
   const syncMetadataRef = React.useRef(
     new Map<string, { fromCache: boolean; hasPendingWrites: boolean }>()
@@ -954,6 +968,11 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
       void reconnectFirestoreNetwork()
         .then(() => flushPendingFirestoreWrites(5000))
+        .then(() => {
+          if (auth.currentUser && auth.currentUser.emailVerified) {
+            void syncAndMergeRef.current?.({ manual: false });
+          }
+        })
         .catch((error) => {
           console.warn('Firestore network recovery failed; writes will retry on reconnect.', error);
         });
@@ -1084,6 +1103,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   }, [
     user,
     authRefreshTick,
+    mergeInProgress,
     shopProfile,
     inventory,
     sales,
@@ -2100,7 +2120,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     batch.set(doc(db, `shops/${activeUser.uid}/sales`, id), payload);
     if (matchedInv && remainingStock !== null) {
       batch.update(doc(db, `shops/${activeUser.uid}/inventory`, invId), {
-        quantity: increment(-quantity),
+        quantity: remainingStock,
         updatedAt: serverTimestamp(),
       });
     }
@@ -2215,7 +2235,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       batch.update(saleRef, updates);
       if (matchedInv && updatedStock !== null) {
         batch.update(doc(db, `shops/${activeUser.uid}/inventory`, matchedInv.id), {
-          quantity: increment((existingSale?.quantity ?? quantity) - quantity),
+          quantity: updatedStock,
           updatedAt: serverTimestamp(),
         });
       }
@@ -4145,7 +4165,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       if (targetInv) {
         const nextQty = Math.max(0, targetInv.quantity - deductQty);
         batch.update(doc(db, `shops/${uid}/inventory`, invId), {
-          quantity: increment(-deductQty),
+          quantity: nextQty,
           updatedAt: serverTimestamp(),
         });
       }
@@ -5131,6 +5151,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         }
         const warmForUid = readWarmCacheForUid(uid);
         if (warmForUid) localSources.push(warmForUid);
+        const legacyWarmForUid = readLegacyWarmCacheForUid(uid);
+        if (legacyWarmForUid) localSources.push(legacyWarmForUid);
         const rolling = getRollingRecoverySnapshotData<MergeableCollectionsSnapshot>(uid);
         if (rolling) localSources.push(rolling);
         const vaultSnaps = await readAllVaultSnapshotsForMerge(uid).catch(() => []);
@@ -5149,6 +5171,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         if (result.failedCount === 0) {
           try {
             localStorage.setItem(`${DEVICE_MERGE_DONE_PREFIX}${uid}`, new Date().toISOString());
+            if (legacyWarmForUid) {
+              localStorage.removeItem(LEGACY_WARM_CACHE_KEY);
+            }
           } catch {
             // Ignore storage errors
           }
@@ -5185,7 +5210,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     [notify]
   );
 
-  // Automatic one-time-per-device cross-DB & offline-cache safe merge when verified shop loads
+  syncAndMergeRef.current = syncAndMergeAllData;
+
+  // Automatic safe add-only cross-DB & offline-cache merge when verified shop loads
   useEffect(() => {
     if (!user || !user.emailVerified || !shopProfile || shopProfile.ownerId !== user.uid) {
       return;
@@ -5197,7 +5224,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     // device-local flag. The flag remains as merge-status metadata for the recovery cache.
     const timer = window.setTimeout(() => {
       void syncAndMergeAllData({ manual: false });
-    }, 250);
+    }, 600);
     return () => window.clearTimeout(timer);
   }, [user, shopProfile?.ownerId, syncAndMergeAllData]);
 

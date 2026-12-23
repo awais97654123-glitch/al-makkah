@@ -83,7 +83,12 @@ export function generateReceiptNo(prefix: 'POS' | 'AMB' | 'CHG' | 'RET' | 'TZB' 
   const yy = String(now.getFullYear()).slice(-2);
   const mm = String(now.getMonth() + 1).padStart(2, '0');
   const dd = String(now.getDate()).padStart(2, '0');
-  const rand = Math.floor(1000 + Math.random() * 9000);
+  let rand = Math.floor(10000 + Math.random() * 90000);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const buf = new Uint32Array(1);
+    crypto.getRandomValues(buf);
+    rand = 10000 + (buf[0] % 90000);
+  }
   return `${prefix}-${yy}${mm}${dd}-${rand}`;
 }
 
