@@ -332,7 +332,7 @@ service cloud.firestore {
           'refNo', 'actorName', 'actorEmail', 'createdAt'
         ])
         && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
-        && data.category in ['sale', 'charging', 'tehzab', 'terminal', 'expense', 'return', 'inventory', 'warranty', 'barcode', 'print', 'search', 'security']
+        && data.category in ['sale', 'charging', 'tehzab', 'terminal', 'expense', 'return', 'inventory', 'warranty', 'khata', 'barcode', 'print', 'search', 'security']
         && data.action is string && data.action.size() >= 1 && data.action.size() <= 40
         && data.action.matches('^[a-z0-9_]+$')
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
@@ -436,6 +436,40 @@ service cloud.firestore {
         && (!('paidBank' in data) || (data.paidBank is number && data.paidBank >= 0 && data.paidBank <= 100000000))
         && (!('paidScrap' in data) || (data.paidScrap is number && data.paidScrap >= 0 && data.paidScrap <= 100000000))
         && data.notes is string && data.notes.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKhataEntry(data) {
+      return data.keys().hasAll([
+          'ownerId', 'receiptNo', 'billDate', 'customerName', 'mobileNumber',
+          'sourceType', 'linkedDocId', 'linkedReceiptNo', 'itemSummary',
+          'totalAmount', 'paidAmount', 'remainingAmount', 'status',
+          'payments', 'notes', 'clearedDate', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'receiptNo', 'billDate', 'customerName', 'mobileNumber',
+          'sourceType', 'linkedDocId', 'linkedReceiptNo', 'itemSummary',
+          'totalAmount', 'paidAmount', 'remainingAmount', 'status',
+          'payments', 'notes', 'clearedDate', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && isValidReceiptNo(data.receiptNo)
+        && isValidDateString(data.billDate)
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100
+        && data.mobileNumber is string && data.mobileNumber.size() <= 30
+        && data.sourceType in ['battery', 'tehzab', 'charging', 'manual']
+        && data.linkedDocId is string && data.linkedDocId.size() <= 128
+        && data.linkedReceiptNo is string && data.linkedReceiptNo.size() <= 40
+        && data.itemSummary is string && data.itemSummary.size() >= 1 && data.itemSummary.size() <= 300
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 100000000
+        && data.paidAmount is number && data.paidAmount >= 0 && data.paidAmount <= 100000000
+        && data.remainingAmount is number && data.remainingAmount >= 0 && data.remainingAmount <= 100000000
+        && data.status in ['pending', 'partial', 'cleared']
+        && data.payments is list && data.payments.size() <= 50
+        && (data.payments.size() == 0 || data.payments[0] is map)
+        && data.notes is string && data.notes.size() <= 300
+        && (data.clearedDate == '' || isValidDateString(data.clearedDate))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -1017,6 +1051,51 @@ service cloud.firestore {
         allow update: if false;
 
         allow delete: if false;
+      }
+
+      // -----------------------------------------------------------------------
+      // Customer Khata (Credit / Udhar Ledger) Subcollection
+      // -----------------------------------------------------------------------
+      match /khata/{khataId} {
+        allow get: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(khataId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
+
+        allow list: if isVerifiedUser()
+          && shopId == request.auth.uid
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(khataId)
+          && isValidKhataEntry(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isShopOwner(shopId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(khataId)
+          && isValidKhataEntry(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().receiptNo == existing().receiptNo
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'billDate', 'customerName', 'mobileNumber', 'itemSummary',
+            'totalAmount', 'paidAmount', 'remainingAmount', 'status',
+            'payments', 'notes', 'clearedDate', 'updatedAt'
+          ])
+          && isShopOwner(shopId);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(shopId)
+          && isValidId(khataId)
+          && existing().ownerId == request.auth.uid
+          && isShopOwner(shopId);
       }
     }
 

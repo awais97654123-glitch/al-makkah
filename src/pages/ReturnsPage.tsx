@@ -35,7 +35,7 @@ export const ReturnsPage = React.memo(function ReturnsPage() {
   const [capacityAh, setCapacityAh] = useState('150');
   const [quantity, setQuantity] = useState(1);
   const [returnType, setReturnType] = useState<ReturnTypeOption>('warranty_claim');
-  const [refundAmount, setRefundAmount] = useState('0');
+  const [refundAmount, setRefundAmount] = useState('');
   const [inventoryItemId, setInventoryItemId] = useState('');
   const [restocked, setRestocked] = useState(false);
   const [reason, setReason] = useState('');
@@ -94,12 +94,16 @@ export const ReturnsPage = React.memo(function ReturnsPage() {
         reason: reason.trim(),
       });
 
+      setSaleLookup('');
       setOriginalReceiptNo('');
+      setReturnDate(getTodayDateString());
       setCustomerName('');
       setMobileNumber('');
       setBatteryName('');
+      setCapacityAh('150');
       setQuantity(1);
-      setRefundAmount('0');
+      setReturnType('warranty_claim');
+      setRefundAmount('');
       setInventoryItemId('');
       setRestocked(false);
       setReason('');

@@ -62,6 +62,7 @@ export const HistoryPage = React.memo(function HistoryPage() {
     returns,
     chargingTickets,
     combinedBills,
+    khataEntries,
     setActiveReceipt,
     deliverCombinedBillCharging,
     deleteBatterySale,
@@ -71,6 +72,8 @@ export const HistoryPage = React.memo(function HistoryPage() {
     deleteBatteryReturn,
     deleteChargingTicket,
     deleteCombinedBill,
+    clearKhataEntry,
+    deleteKhataEntry,
     logActivity,
     notify,
   } = useShop();
@@ -258,6 +261,36 @@ export const HistoryPage = React.memo(function HistoryPage() {
     [expenses, q, matchesDate]
   );
 
+  const filteredKhata = useMemo(
+    () =>
+      khataEntries.filter((k) => {
+        if (!matchesDate(k.billDate)) return false;
+        if (!q) return true;
+        return (
+          k.customerName.toLowerCase().includes(q) ||
+          k.mobileNumber.toLowerCase().includes(q) ||
+          k.receiptNo.toLowerCase().includes(q) ||
+          k.linkedReceiptNo.toLowerCase().includes(q) ||
+          k.itemSummary.toLowerCase().includes(q) ||
+          k.notes.toLowerCase().includes(q)
+        );
+      }),
+    [khataEntries, q, matchesDate]
+  );
+
+  const dateScopedKhataSummary = useMemo(() => {
+    let remaining = 0;
+    let openCount = 0;
+    for (const k of khataEntries) {
+      if (!matchesDate(k.billDate)) continue;
+      if (k.remainingAmount > 0) {
+        remaining += k.remainingAmount;
+        openCount += 1;
+      }
+    }
+    return { remaining, openCount };
+  }, [khataEntries, matchesDate]);
+
   // Date-scoped datasets for the Financial Profit & Expense Dashboard and All-History Print Statement
   // (Strictly avoids double-counting combinedBills because combinedBills already sync into sales/charging/tehzab/terminal)
   const dateScopedBattery = useMemo(
@@ -375,6 +408,9 @@ export const HistoryPage = React.memo(function HistoryPage() {
     if (activeTab === 'expenses') {
       return filteredExpenses.reduce((acc, exp) => acc + exp.amount, 0);
     }
+    if (activeTab === 'khata') {
+      return filteredKhata.reduce((acc, k) => acc + Math.max(0, k.remainingAmount), 0);
+    }
     return filteredCharging.reduce((acc, c) => acc + c.amount, 0);
   }, [
     activeTab,
@@ -384,6 +420,7 @@ export const HistoryPage = React.memo(function HistoryPage() {
     filteredTerminal,
     filteredReturns,
     filteredExpenses,
+    filteredKhata,
     filteredCharging,
   ]);
 
@@ -400,6 +437,8 @@ export const HistoryPage = React.memo(function HistoryPage() {
       ? filteredReturns.length
       : activeTab === 'expenses'
       ? filteredExpenses.length
+      : activeTab === 'khata'
+      ? filteredKhata.length
       : filteredCharging.length;
 
   const visibleCombined = useMemo(
@@ -429,6 +468,10 @@ export const HistoryPage = React.memo(function HistoryPage() {
   const visibleExpenses = useMemo(
     () => filteredExpenses.slice(0, visibleLimit),
     [filteredExpenses, visibleLimit]
+  );
+  const visibleKhata = useMemo(
+    () => filteredKhata.slice(0, visibleLimit),
+    [filteredKhata, visibleLimit]
   );
 
   const openTerminalReceipt = useCallback(
@@ -572,6 +615,14 @@ export const HistoryPage = React.memo(function HistoryPage() {
         expenses: filteredExpenses,
       });
       notify('success', `Downloaded ${filteredExpenses.length} Daily Kharcha records as .json (restorable).`);
+    } else if (activeTab === 'khata') {
+      await downloadCategoryBackupJson({
+        uid: user.uid,
+        shopProfile,
+        category: 'khataEntries',
+        khataEntries: filteredKhata,
+      });
+      notify('success', `Downloaded ${filteredKhata.length} Khata ledger records as .json (restorable).`);
     } else {
       await downloadCategoryBackupJson({
         uid: user.uid,
@@ -591,6 +642,7 @@ export const HistoryPage = React.memo(function HistoryPage() {
     filteredTerminal,
     filteredReturns,
     filteredExpenses,
+    filteredKhata,
     filteredCharging,
     notify,
   ]);
@@ -603,6 +655,7 @@ export const HistoryPage = React.memo(function HistoryPage() {
       { id: 'terminal', label: 'Terminal', count: terminalSales.length },
       { id: 'return', label: 'Return', count: returns.length },
       { id: 'charging', label: 'Charging', count: chargingTickets.length },
+      { id: 'khata', label: 'Khata', count: khataEntries.length },
       { id: 'expenses', label: 'Kharcha', count: expenses.length },
     ],
     [
@@ -612,6 +665,7 @@ export const HistoryPage = React.memo(function HistoryPage() {
       terminalSales.length,
       returns.length,
       chargingTickets.length,
+      khataEntries.length,
       expenses.length,
     ]
   );
@@ -881,6 +935,27 @@ export const HistoryPage = React.memo(function HistoryPage() {
               {financialSummary.expensesCount} entries
             </p>
           </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('khata');
+              setConfirmDeleteId(null);
+            }}
+            className={`p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+              activeTab === 'khata'
+                ? 'border-rose-500 bg-rose-50/50'
+                : 'border-slate-200 bg-white hover:border-slate-300'
+            }`}
+          >
+            <p className="text-[11px] font-bold text-slate-500">Khata Due</p>
+            <p className="text-sm font-extrabold font-mono-num text-rose-700 mt-0.5 tabular-nums">
+              {formatCurrency(dateScopedKhataSummary.remaining, currency)}
+            </p>
+            <p className="text-[11px] font-mono-num text-slate-500 mt-0.5">
+              {dateScopedKhataSummary.openCount} pending
+            </p>
+          </button>
         </div>
       </section>
 
@@ -916,11 +991,11 @@ export const HistoryPage = React.memo(function HistoryPage() {
             <div className="text-left lg:text-right">
               <p className="text-[11px] text-slate-500">
                 Filtered Total ({activeCount}{' '}
-                {activeTab === 'expenses' ? 'expenses' : 'bills'})
+                {activeTab === 'expenses' ? 'expenses' : activeTab === 'khata' ? 'khata due' : 'bills'})
               </p>
               <p
                 className={`text-base font-extrabold font-mono-num ${
-                  activeTab === 'expenses' ? 'text-rose-700' : 'text-slate-900'
+                  activeTab === 'expenses' || activeTab === 'khata' ? 'text-rose-700' : 'text-slate-900'
                 }`}
               >
                 {formatCurrency(activeCategoryTotal, currency)}
@@ -1661,6 +1736,122 @@ export const HistoryPage = React.memo(function HistoryPage() {
                               type="button"
                               onClick={() => setConfirmDeleteId(exp.id)}
                               aria-label="Delete expense"
+                              className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        )}
+
+        {activeTab === 'khata' && (
+          filteredKhata.length === 0 ? (
+            <EmptyHistory label="Khata" />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    <th className="py-3 px-5">Ref #</th>
+                    <th className="py-3 px-4">Date</th>
+                    <th className="py-3 px-4">Customer</th>
+                    <th className="py-3 px-4">Category &amp; Item</th>
+                    <th className="py-3 px-4 text-right">Total</th>
+                    <th className="py-3 px-4 text-right">Paid</th>
+                    <th className="py-3 px-4 text-right">Remaining</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-5 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs">
+                  {visibleKhata.map((k) => (
+                    <tr key={k.id} className="hover:bg-slate-50/70 transition-colors">
+                      <td className="py-3.5 px-5 font-mono-num font-bold text-blue-700 whitespace-nowrap">
+                        {k.linkedReceiptNo || k.receiptNo}
+                      </td>
+                      <td className="py-3.5 px-4 font-mono-num text-slate-600 whitespace-nowrap">
+                        {formatDateDisplay(k.billDate)}
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <div className="font-semibold text-slate-900">{k.customerName}</div>
+                        {k.mobileNumber && (
+                          <div className="text-[11px] text-slate-500 font-mono-num">{k.mobileNumber}</div>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4 max-w-[240px]">
+                        <div className="font-medium text-slate-800 truncate">{k.itemSummary}</div>
+                        <div className="text-[11px] text-slate-500 capitalize">{k.sourceType}</div>
+                      </td>
+                      <td className="py-3.5 px-4 text-right font-mono-num tabular-nums text-slate-700 whitespace-nowrap">
+                        {formatCurrency(k.totalAmount, currency)}
+                      </td>
+                      <td className="py-3.5 px-4 text-right font-mono-num tabular-nums text-emerald-700 whitespace-nowrap">
+                        {formatCurrency(k.paidAmount, currency)}
+                      </td>
+                      <td
+                        className={`py-3.5 px-4 text-right font-mono-num tabular-nums font-bold whitespace-nowrap ${
+                          k.remainingAmount > 0 ? 'text-rose-700' : 'text-slate-400'
+                        }`}
+                      >
+                        {formatCurrency(k.remainingAmount, currency)}
+                      </td>
+                      <td className="py-3.5 px-4 whitespace-nowrap">
+                        <span
+                          className={`font-semibold ${
+                            k.status === 'cleared'
+                              ? 'text-emerald-700'
+                              : k.status === 'partial'
+                                ? 'text-amber-700'
+                                : 'text-rose-700'
+                          }`}
+                        >
+                          {k.status === 'cleared' ? 'Cleared' : k.status === 'partial' ? 'Partial' : 'Pending'}
+                        </span>
+                      </td>
+                      <td className="py-3.5 px-5 text-right whitespace-nowrap">
+                        {confirmDeleteId === k.id ? (
+                          <div className="inline-flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void deleteKhataEntry(k.id);
+                                setConfirmDeleteId(null);
+                              }}
+                              className="text-xs font-semibold text-red-700 hover:underline cursor-pointer"
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="inline-flex items-center gap-1.5">
+                            {k.remainingAmount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => void clearKhataEntry(k.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white font-semibold cursor-pointer"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                Clear
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(k.id)}
+                              aria-label="Delete khata entry"
                               className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md cursor-pointer"
                             >
                               <Trash2 className="w-3.5 h-3.5" />

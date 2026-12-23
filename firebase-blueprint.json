@@ -831,7 +831,7 @@
         },
         "category": {
           "type": "string",
-          "enum": ["sale", "charging", "tehzab", "terminal", "expense", "return", "inventory", "warranty", "barcode", "print", "search", "security"]
+          "enum": ["sale", "charging", "tehzab", "terminal", "expense", "return", "inventory", "warranty", "khata", "barcode", "print", "search", "security"]
         },
         "action": {
           "type": "string",
@@ -1137,6 +1137,110 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "KhataEntry": {
+      "title": "KhataEntry",
+      "description": "Customer credit (udhar/khata) bill ledger entry linked to battery sales, tehzab sales, charging jobs, or manual credit entries.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "receiptNo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "billDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 20,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "mobileNumber": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["battery", "tehzab", "charging", "manual"]
+        },
+        "linkedDocId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "linkedReceiptNo": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "itemSummary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "totalAmount": {
+          "type": "number"
+        },
+        "paidAmount": {
+          "type": "number"
+        },
+        "remainingAmount": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "partial", "cleared"]
+        },
+        "payments": {
+          "type": "array",
+          "description": "Bounded list of up to 50 timestamped payment records."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "clearedDate": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "receiptNo",
+        "billDate",
+        "customerName",
+        "mobileNumber",
+        "sourceType",
+        "linkedDocId",
+        "linkedReceiptNo",
+        "itemSummary",
+        "totalAmount",
+        "paidAmount",
+        "remainingAmount",
+        "status",
+        "payments",
+        "notes",
+        "clearedDate",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1187,6 +1291,10 @@
     "/shops/{shopId}/activityLogs/{logId}": {
       "schema": { "$ref": "#/entities/ShopActivityLog" },
       "description": "Immutable, non-deletable shop activity notification log strictly isolated per shopId."
+    },
+    "/shops/{shopId}/khata/{khataId}": {
+      "schema": { "$ref": "#/entities/KhataEntry" },
+      "description": "Customer credit (udhar/khata) bill ledger entries strictly isolated per shopId."
     },
     "/remoteScanners/{sessionId}": {
       "schema": { "$ref": "#/entities/RemoteScannerSession" },

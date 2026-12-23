@@ -31,6 +31,7 @@ import {
   Cable,
   Wallet,
   RefreshCw,
+  BookOpen,
 } from 'lucide-react';
 import { useActivityLogs, useShop, useToasts } from '../context/ShopContext';
 import type { NavPage, ShopActivityLog } from '../types/pos';
@@ -64,6 +65,7 @@ const PRIMARY_NAV_ITEMS: {
   { id: 'tehzab', label: 'Tehzab', shortcut: 'Alt+6', icon: Droplets },
   { id: 'terminal', label: 'Terminal', shortcut: 'Alt+7', icon: Cable },
   { id: 'expenses', label: 'Kharcha', shortcut: 'Menu', icon: Wallet },
+  { id: 'khata', label: 'Khata', shortcut: 'Menu', icon: BookOpen },
   { id: 'warranty', label: 'Warranty', shortcut: 'Alt+8', icon: ShieldCheck },
   { id: 'claims', label: 'Claim', shortcut: 'Alt+9', icon: ClipboardCheck },
 ];
@@ -168,6 +170,14 @@ function getActivityMeta(log: ShopActivityLog): {
       toneClass: 'text-slate-700',
       iconBgClass: 'bg-slate-100 text-slate-700',
       icon: ShieldCheck,
+    };
+  }
+  if (log.category === 'khata') {
+    return {
+      tag: 'KHATA',
+      toneClass: 'text-rose-700',
+      iconBgClass: 'bg-rose-50 text-rose-700',
+      icon: BookOpen,
     };
   }
   if (log.category === 'charging') {
@@ -510,6 +520,7 @@ export const Layout = React.memo(function Layout({
     chargingTickets,
     inventory,
     warrantyClaims,
+    khataEntries,
     firestoreSyncStatus,
     firestoreSyncError,
     cloudDatabaseId,
@@ -534,6 +545,10 @@ export const Layout = React.memo(function Layout({
     [inventory]
   );
   const totalClaimsCount = warrantyClaims.length;
+  const openKhataCount = useMemo(
+    () => khataEntries.filter((k) => k.remainingAmount > 0).length,
+    [khataEntries]
+  );
 
   const shopName = shopProfile?.shopName || 'Al Makka Battery';
   const displayName = shopProfile?.username || 'Shop Owner';
@@ -642,7 +657,9 @@ export const Layout = React.memo(function Layout({
                       ? lowStockCount
                       : item.id === 'claims' && totalClaimsCount > 0
                         ? totalClaimsCount
-                        : null;
+                        : item.id === 'khata' && openKhataCount > 0
+                          ? openKhataCount
+                          : null;
 
                 return (
                   <button
@@ -679,7 +696,7 @@ export const Layout = React.memo(function Layout({
                             ? 'text-blue-600'
                             : item.id === 'inventory'
                               ? 'text-amber-700'
-                              : item.id === 'claims'
+                              : item.id === 'claims' || item.id === 'khata'
                                 ? 'text-red-600'
                                 : 'text-slate-500'
                         }`}
@@ -1049,7 +1066,9 @@ export const Layout = React.memo(function Layout({
                       ? lowStockCount
                       : item.id === 'claims' && totalClaimsCount > 0
                         ? totalClaimsCount
-                        : null;
+                        : item.id === 'khata' && openKhataCount > 0
+                          ? openKhataCount
+                          : null;
                 return (
                   <button
                     key={item.id}
@@ -1074,7 +1093,7 @@ export const Layout = React.memo(function Layout({
                         className={`text-xs font-mono-num font-bold tabular-nums ${
                           isActive
                             ? 'text-blue-100'
-                            : item.id === 'claims'
+                            : item.id === 'claims' || item.id === 'khata'
                               ? 'text-red-600'
                               : 'text-slate-500'
                         }`}

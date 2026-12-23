@@ -11,6 +11,7 @@ export type NavPage =
   | 'expenses'
   | 'warranty'
   | 'claims'
+  | 'khata'
   | 'history'
   | 'settings';
 
@@ -23,6 +24,7 @@ export type HistoryCategory =
   | 'terminal'
   | 'return'
   | 'charging'
+  | 'khata'
   | 'expenses';
 
 export type ShopBarcodeCategory = 'selling' | 'charging' | 'tehzab' | 'terminal';
@@ -285,6 +287,41 @@ export interface CombinedBill {
   updatedAt?: Timestamp;
 }
 
+export type KhataSourceType = 'battery' | 'tehzab' | 'charging' | 'manual';
+export type KhataStatus = 'pending' | 'partial' | 'cleared';
+export type KhataPaymentMethod = 'cash' | 'bank' | 'scrap' | 'other';
+
+export interface KhataPaymentRecord {
+  id: string;
+  date: string;
+  amount: number;
+  method: KhataPaymentMethod;
+  note: string;
+  recordedAt: string;
+}
+
+export interface KhataEntry {
+  id: string;
+  ownerId: string;
+  receiptNo: string;
+  billDate: string;
+  customerName: string;
+  mobileNumber: string;
+  sourceType: KhataSourceType;
+  linkedDocId: string;
+  linkedReceiptNo: string;
+  itemSummary: string;
+  totalAmount: number;
+  paidAmount: number;
+  remainingAmount: number;
+  status: KhataStatus;
+  payments: KhataPaymentRecord[];
+  notes: string;
+  clearedDate: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
 export type ReceiptData =
   | { kind: 'combined'; data: CombinedBill }
   | { kind: 'battery'; data: BatterySale }
@@ -303,6 +340,7 @@ export type ActivityLogCategory =
   | 'return'
   | 'inventory'
   | 'warranty'
+  | 'khata'
   | 'barcode'
   | 'print'
   | 'search'
@@ -339,6 +377,11 @@ export type ActivityLogAction =
   | 'return_edit'
   | 'return_delete'
   | 'warranty_out'
+  | 'khata_create'
+  | 'khata_payment'
+  | 'khata_clear'
+  | 'khata_edit'
+  | 'khata_delete'
   | 'inventory_create'
   | 'inventory_edit'
   | 'inventory_stock'

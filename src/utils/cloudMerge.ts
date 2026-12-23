@@ -23,6 +23,11 @@ import type {
   ChargingTicket,
   CombinedBill,
   InventoryItem,
+  KhataEntry,
+  KhataPaymentMethod,
+  KhataPaymentRecord,
+  KhataSourceType,
+  KhataStatus,
   PaymentStatus,
   ReturnTypeOption,
   ShopBarcodeCategory,
@@ -61,6 +66,7 @@ export interface MergeableCollectionsSnapshot {
   warrantyClaims?: WarrantyClaim[];
   barcodeItems?: ShopBarcodeItem[];
   combinedBills?: CombinedBill[];
+  khataEntries?: KhataEntry[];
 }
 
 export interface CloudMergeResult {
@@ -85,7 +91,8 @@ export function countSnapshotRecords(snap: MergeableCollectionsSnapshot | null |
     (snap.expenses?.length || 0) +
     (snap.warrantyClaims?.length || 0) +
     (snap.barcodeItems?.length || 0) +
-    (snap.combinedBills?.length || 0)
+    (snap.combinedBills?.length || 0) +
+    (snap.khataEntries?.length || 0)
   );
 }
 
@@ -109,7 +116,7 @@ function safeReceiptKey(value: string | undefined): string {
   return (value || '').trim().toLowerCase();
 }
 
-function buildValidReceiptNo(raw: string | undefined, prefix: 'POS' | 'AMB' | 'CHG' | 'RET' | 'TZB' | 'WRN'): string {
+function buildValidReceiptNo(raw: string | undefined, prefix: 'POS' | 'AMB' | 'CHG' | 'RET' | 'TZB' | 'WRN' | 'KHT'): string {
   const sanitized = sanitizeId(raw || '', FIELD_LIMITS.receiptNo);
   if (sanitized && /^[a-zA-Z0-9_-]{1,40}$/.test(sanitized)) return sanitized;
   return generateReceiptNo(prefix);
@@ -142,7 +149,7 @@ function resolveUniqueReceiptNo(
   desired: string,
   cleanId: string,
   usedKeys: Set<string>,
-  prefix: 'POS' | 'AMB' | 'CHG' | 'RET' | 'TZB' | 'WRN'
+  prefix: 'POS' | 'AMB' | 'CHG' | 'RET' | 'TZB' | 'WRN' | 'KHT'
 ): string {
   const base = buildValidReceiptNo(desired, prefix);
   if (!usedKeys.has(safeReceiptKey(base))) {
@@ -239,6 +246,7 @@ async function fetchAllCollectionsFromDb(
     warrantyClaims,
     barcodeItems,
     combinedBills,
+    khataEntries,
   ] = await Promise.all([
     reader<InventoryItem>(targetDb, uid, 'inventory'),
     reader<BatterySale>(targetDb, uid, 'sales'),
@@ -250,6 +258,7 @@ async function fetchAllCollectionsFromDb(
     reader<WarrantyClaim>(targetDb, uid, 'warrantyClaims'),
     reader<ShopBarcodeItem>(targetDb, uid, 'barcodeItems'),
     reader<CombinedBill>(targetDb, uid, 'combinedBills'),
+    reader<KhataEntry>(targetDb, uid, 'khata'),
   ]);
 
   let shopProfile: ShopProfile | null = null;
@@ -283,6 +292,7 @@ async function fetchAllCollectionsFromDb(
     warrantyClaims,
     barcodeItems,
     combinedBills,
+    khataEntries,
   };
 }
 
@@ -457,6 +467,15 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
   const seenClaimIds = new Set((primaryData.warrantyClaims || []).map((w) => w.id));
   const seenClaimReceipts = new Set(
     (primaryData.warrantyClaims || []).map((w) => safeReceiptKey(w.receiptNo)).filter(Boolean)
+  );
+  const seenKhataIds = new Set((primaryData.khataEntries || []).map((k) => k.id));
+  const seenKhataReceipts = new Set(
+    (primaryData.khataEntries || []).map((k) => safeReceiptKey(k.receiptNo)).filter(Boolean)
+  );
+  const seenKhataFingerprints = new Set(
+    (primaryData.khataEntries || []).map((k) =>
+      makeBillFingerprint(k.receiptNo, k.billDate, k.customerName, Number(k.totalAmount) || 0)
+    )
   );
 
   const createOps: { refPath: string; id: string; data: Record<string, unknown> }[] = [];
@@ -967,6 +986,82 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
           claimAction: safeAction,
           diagnosticFault: sanitizeText(wc.diagnosticFault || 'Warranty Claim', FIELD_LIMITS.diagnosticFault) || 'Warranty Claim',
           notes: sanitizeText(wc.notes || '', FIELD_LIMITS.notes),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    // 11. Khata (Customer Credit / Udhar Ledger)
+    const validKhataSources: KhataSourceType[] = ['battery', 'tehzab', 'charging', 'manual'];
+    const validKhataStatuses: KhataStatus[] = ['pending', 'partial', 'cleared'];
+    const validKhataMethods: KhataPaymentMethod[] = ['cash', 'bank', 'scrap', 'other'];
+    for (const kh of src.khataEntries || []) {
+      if (kh.ownerId && kh.ownerId !== uid) continue;
+      const cleanId = sanitizeId(kh.id || '') || generateDocId('kht');
+      const billDate = ensureValidDate(kh.billDate);
+      const customerName = sanitizeText(kh.customerName || 'Customer', FIELD_LIMITS.customerName) || 'Customer';
+      const totalAmount = clampNumber(Number(kh.totalAmount) || 0, 0, 100000000);
+      const rawReceipt = buildValidReceiptNo(kh.receiptNo, 'KHT');
+      const khFp = makeBillFingerprint(rawReceipt, billDate, customerName, totalAmount);
+      if (seenKhataIds.has(cleanId) || seenKhataFingerprints.has(khFp)) {
+        skippedCount++;
+        continue;
+      }
+      const receiptNo = resolveUniqueReceiptNo(rawReceipt, cleanId, seenKhataReceipts, 'KHT');
+      const rKey = safeReceiptKey(receiptNo);
+      seenKhataIds.add(cleanId);
+      if (rKey) seenKhataReceipts.add(rKey);
+      seenKhataFingerprints.add(khFp);
+
+      const paidAmount = clampNumber(Number(kh.paidAmount) || 0, 0, totalAmount);
+      const remainingAmount = Math.max(0, Math.round((totalAmount - paidAmount) * 100) / 100);
+      const status: KhataStatus =
+        remainingAmount <= 0
+          ? 'cleared'
+          : validKhataStatuses.includes(kh.status)
+            ? kh.status
+            : paidAmount > 0
+              ? 'partial'
+              : 'pending';
+      const safePayments: KhataPaymentRecord[] = Array.isArray(kh.payments)
+        ? kh.payments.slice(0, 50).map((p, idx) => ({
+            id: sanitizeId(p.id || '') || `${cleanId}_p${idx}`,
+            date: ensureValidDate(p.date || billDate),
+            amount: clampNumber(Number(p.amount) || 0, 0, 100000000),
+            method: validKhataMethods.includes(p.method) ? p.method : 'cash',
+            note: sanitizeText(p.note || '', 160),
+            recordedAt:
+              typeof p.recordedAt === 'string' && p.recordedAt.length <= 40
+                ? p.recordedAt
+                : new Date().toISOString(),
+          }))
+        : [];
+      const clearedDateRaw = sanitizeText(kh.clearedDate || '', 20);
+      const clearedDate =
+        status === 'cleared'
+          ? ensureValidDate(clearedDateRaw || billDate)
+          : '';
+      createOps.push({
+        refPath: `shops/${uid}/khata`,
+        id: cleanId,
+        data: {
+          ownerId: uid,
+          receiptNo,
+          billDate,
+          customerName,
+          mobileNumber: sanitizeText(kh.mobileNumber || '', FIELD_LIMITS.mobileNumber),
+          sourceType: validKhataSources.includes(kh.sourceType) ? kh.sourceType : 'manual',
+          linkedDocId: sanitizeId(kh.linkedDocId || ''),
+          linkedReceiptNo: sanitizeText(kh.linkedReceiptNo || '', FIELD_LIMITS.receiptNo),
+          itemSummary: sanitizeText(kh.itemSummary || 'Credit Bill', FIELD_LIMITS.notes) || 'Credit Bill',
+          totalAmount,
+          paidAmount,
+          remainingAmount,
+          status,
+          payments: safePayments,
+          notes: sanitizeText(kh.notes || '', FIELD_LIMITS.notes),
+          clearedDate,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         },

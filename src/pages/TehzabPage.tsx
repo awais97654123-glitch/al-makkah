@@ -51,7 +51,9 @@ export const TehzabPage = React.memo(function TehzabPage() {
     createTehzabSale,
     updateTehzabSale,
     deleteTehzabSale,
+    createKhataEntry,
     setActiveReceipt,
+    notify,
   } = useShop();
 
   const currency = shopProfile?.currency || 'Rs.';
@@ -68,7 +70,10 @@ export const TehzabPage = React.memo(function TehzabPage() {
   const [itemName, setItemName] = useState('');
   const [cartons, setCartons] = useState('0');
   const [loosePieces, setLoosePieces] = useState('1');
-  const [price, setPrice] = useState(String(Math.round(1.5 * ratePerLiter)));
+  const [price, setPrice] = useState('');
+  const [customerMobile, setCustomerMobile] = useState('');
+  const [paidNow, setPaidNow] = useState('');
+  const [addToKhata, setAddToKhata] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
 
@@ -229,26 +234,57 @@ export const TehzabPage = React.memo(function TehzabPage() {
       return;
     }
 
+    const billTotal = parsedPrice * totalQuantity;
+    const paidNum = paidNow.trim() ? Math.max(0, Number(paidNow) || 0) : addToKhata ? 0 : billTotal;
+    if (paidNum > billTotal) {
+      setFormError('Paid amount cannot exceed total bill amount.');
+      return;
+    }
+
     setFormError('');
     setSubmitting(true);
     try {
       const savedSale = await createTehzabSale({
         saleDate: getTodayDateString(),
         customerName: cleanName,
-        mobileNumber: '',
+        mobileNumber: customerMobile.trim(),
         productType: 'tehzab',
         litersLabel: litersLabel.trim() || `${numLiters}L`,
         litersNumeric: numLiters,
         quantity: totalQuantity,
         unitPrice: parsedPrice,
-        totalAmount: parsedPrice * totalQuantity,
+        totalAmount: billTotal,
+        paidCash: paidNow.trim() || addToKhata ? paidNum : undefined,
         notes: '',
       });
+      const remainingDue = Math.max(0, billTotal - paidNum);
+      if (remainingDue > 0 && (addToKhata || paidNow.trim() !== '')) {
+        await createKhataEntry({
+          billDate: getTodayDateString(),
+          customerName: cleanName,
+          mobileNumber: customerMobile.trim(),
+          sourceType: 'tehzab',
+          linkedDocId: savedSale.id,
+          linkedReceiptNo: savedSale.receiptNo,
+          itemSummary: `${litersLabel.trim() || `${numLiters}L`} Tehzab × ${totalQuantity} pcs`,
+          totalAmount: billTotal,
+          paidAmount: paidNum,
+          initialMethod: 'cash',
+          notes: '',
+        });
+        notify(
+          'info',
+          `Remaining ${formatCurrency(remainingDue, currency)} saved to ${cleanName}'s Khata.`
+        );
+      }
       setActiveReceipt({ kind: 'tehzab', data: savedSale }, false);
       setItemName('');
+      setCustomerMobile('');
       setCartons('0');
       setLoosePieces('1');
-      setPrice(String(Math.round(numLiters * ratePerLiter)));
+      setPrice('');
+      setPaidNow('');
+      setAddToKhata(false);
       requestAnimationFrame(() => nameInputRef.current?.focus());
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Failed to save tehzab sale.');
@@ -538,6 +574,67 @@ export const TehzabPage = React.memo(function TehzabPage() {
                   {formatCurrency((Number(price) || 0) * quantity, currency)}
                 </span>
               </p>
+            </div>
+
+            {/* Optional Customer Mobile & Khata (Udhar) */}
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={addToKhata}
+                    onChange={(e) => setAddToKhata(e.target.checked)}
+                    className="w-4 h-4 rounded border-slate-300 text-rose-700 focus:ring-rose-600"
+                  />
+                  <span>Udhar / Khata (Partial or Full)</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddToKhata(true);
+                    setPaidNow('0');
+                  }}
+                  className="text-[11px] font-semibold text-rose-700 hover:underline cursor-pointer"
+                >
+                  Full Udhar
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="tel"
+                  value={customerMobile}
+                  onChange={(e) => setCustomerMobile(e.target.value)}
+                  placeholder="Mobile (optional)"
+                  className="h-9 px-2.5 text-xs font-mono-num bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-emerald-600"
+                />
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={paidNow}
+                  onChange={(e) => {
+                    setPaidNow(e.target.value);
+                    const total = (Number(price) || 0) * quantity;
+                    const p = Number(e.target.value);
+                    if (e.target.value.trim() && Number.isFinite(p) && p < total) {
+                      setAddToKhata(true);
+                    }
+                  }}
+                  placeholder={`Paid now (${currency})`}
+                  className="h-9 px-2.5 text-xs font-mono-num font-semibold bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+              {addToKhata && (Number(price) || 0) * quantity > 0 && (
+                <div className="flex items-center justify-between text-[11px] text-rose-700 font-semibold">
+                  <span>Will go to Khata Ledger:</span>
+                  <span className="font-mono-num font-bold">
+                    {formatCurrency(
+                      Math.max(0, (Number(price) || 0) * quantity - (Number(paidNow) || 0)),
+                      currency
+                    )}
+                  </span>
+                </div>
+              )}
             </div>
 
             {formError && (

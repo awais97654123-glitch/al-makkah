@@ -30,6 +30,7 @@ export const SellingPage = React.memo(function SellingPage() {
     createBatterySale,
     updateBatterySale,
     deleteBatterySale,
+    createKhataEntry,
     setActiveReceipt,
     notify,
   } = useShop();
@@ -54,6 +55,7 @@ export const SellingPage = React.memo(function SellingPage() {
   const [paidScrap, setPaidScrap] = useState('');
   const [paidBank, setPaidBank] = useState('');
   const [paidCash, setPaidCash] = useState('');
+  const [addToKhata, setAddToKhata] = useState(false);
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -96,6 +98,7 @@ export const SellingPage = React.memo(function SellingPage() {
     setPaidScrap('');
     setPaidBank('');
     setPaidCash('');
+    setAddToKhata(false);
     setNotes('');
     if (focusCustomer) {
       requestAnimationFrame(() => customerNameRef.current?.focus());
@@ -176,7 +179,7 @@ export const SellingPage = React.memo(function SellingPage() {
         });
         resetForm();
       } else {
-        await createBatterySale({
+        const createdSale = await createBatterySale({
           saleDate,
           customerName: customerName.trim(),
           mobileNumber: mobileNumber.trim(),
@@ -195,6 +198,35 @@ export const SellingPage = React.memo(function SellingPage() {
           paidScrap: parsedScrap,
           notes: notes.trim(),
         });
+
+        const totalPaidNow = (parsedCash || 0) + (parsedBank || 0) + (parsedScrap || 0);
+        const remainingDue = Math.max(0, finalAmount - totalPaidNow);
+        const shouldSendToKhata =
+          remainingDue > 0 && (addToKhata || totalPaidNow > 0);
+        if (shouldSendToKhata) {
+          await createKhataEntry({
+            billDate: saleDate,
+            customerName: customerName.trim(),
+            mobileNumber: mobileNumber.trim(),
+            sourceType: 'battery',
+            linkedDocId: createdSale.id,
+            linkedReceiptNo: createdSale.receiptNo,
+            itemSummary: `${batteryName.trim()} (${capacityAh.trim() || '150'}Ah × ${Math.max(1, quantity)})`,
+            totalAmount: finalAmount,
+            paidAmount: totalPaidNow,
+            initialMethod:
+              (parsedCash || 0) >= (parsedBank || 0) && (parsedCash || 0) >= (parsedScrap || 0)
+                ? 'cash'
+                : (parsedBank || 0) >= (parsedScrap || 0)
+                  ? 'bank'
+                  : 'scrap',
+            notes: notes.trim(),
+          });
+          notify(
+            'info',
+            `Remaining ${formatCurrency(remainingDue, currency)} saved to ${customerName.trim()}'s Khata.`
+          );
+        }
         resetForm();
       }
     } finally {
@@ -545,7 +577,36 @@ export const SellingPage = React.memo(function SellingPage() {
             onChangeScrap={setPaidScrap}
             onChangeBank={setPaidBank}
             onChangeCash={setPaidCash}
+            khataEnabled={
+              !editingSale &&
+              (addToKhata ||
+                ((Number(paidCash) || 0) + (Number(paidBank) || 0) + (Number(paidScrap) || 0) > 0 &&
+                  (Number(paidCash) || 0) + (Number(paidBank) || 0) + (Number(paidScrap) || 0) < finalAmount))
+            }
+            onFullKhata={
+              !editingSale
+                ? () => {
+                    setPaidScrap('');
+                    setPaidBank('');
+                    setPaidCash('');
+                    setAddToKhata(true);
+                  }
+                : undefined
+            }
           />
+          {!editingSale && finalAmount > 0 && (
+            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={addToKhata}
+                onChange={(e) => setAddToKhata(e.target.checked)}
+                className="w-4 h-4 rounded border-slate-300 text-rose-700 focus:ring-rose-600"
+              />
+              <span>
+                Send unpaid / remaining balance to <strong className="text-slate-900">Khata Ledger (Udhar)</strong>
+              </span>
+            </label>
+          )}
         </div>
 
         {/* Bottom Checkout Action Bar */}

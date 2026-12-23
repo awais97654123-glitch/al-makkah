@@ -228,6 +228,7 @@ export const ExpensesPage = React.memo(function ExpensesPage() {
         expenseDate,
         items: validItems,
       });
+      setExpenseDate(getTodayDateString());
       setRows([createEmptyRow()]);
       requestAnimationFrame(() => firstNameInputRef.current?.focus());
     } catch (err) {

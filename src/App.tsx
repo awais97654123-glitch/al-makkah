@@ -32,6 +32,7 @@ const loadTerminalPage = () => import('./pages/TerminalPage');
 const loadExpensesPage = () => import('./pages/ExpensesPage');
 const loadWarrantyPage = () => import('./pages/WarrantyPage');
 const loadClaimsPage = () => import('./pages/ClaimsPage');
+const loadKhataPage = () => import('./pages/KhataPage');
 const loadHistoryPage = () => import('./pages/HistoryPage');
 const loadSettingsPage = () => import('./pages/SettingsPage');
 
@@ -45,6 +46,7 @@ const PAGE_PREFETCHERS: Partial<Record<NavPage, () => Promise<unknown>>> = {
   expenses: loadExpensesPage,
   warranty: loadWarrantyPage,
   claims: loadClaimsPage,
+  khata: loadKhataPage,
   history: loadHistoryPage,
   settings: loadSettingsPage,
 };
@@ -76,6 +78,9 @@ const WarrantyPage = lazyWithRetry(() =>
 const ClaimsPage = lazyWithRetry(() =>
   loadClaimsPage().then((m) => ({ default: m.ClaimsPage }))
 );
+const KhataPage = lazyWithRetry(() =>
+  loadKhataPage().then((m) => ({ default: m.KhataPage }))
+);
 const HistoryPage = lazyWithRetry(() =>
   loadHistoryPage().then((m) => ({ default: m.HistoryPage }))
 );
@@ -98,7 +103,7 @@ const SHORTCUT_PAGES: NavPage[] = [
   'history',
 ];
 
-const ALL_PAGES: NavPage[] = [...SHORTCUT_PAGES, 'expenses', 'settings'];
+const ALL_PAGES: NavPage[] = [...SHORTCUT_PAGES, 'khata', 'expenses', 'settings'];
 
 function getInitialPage(): NavPage {
   try {
@@ -262,6 +267,7 @@ function AppShell() {
       void loadReturnsPage();
       void loadWarrantyPage();
       void loadClaimsPage();
+      void loadKhataPage();
       void loadHistoryPage();
       void loadSettingsPage();
     };
@@ -337,6 +343,7 @@ function AppShell() {
               <WarrantyPage onOpenScanner={handleOpenScanner} onNavigate={handleNavigate} />
             )}
             {activePage === 'claims' && <ClaimsPage onNavigate={handleNavigate} />}
+            {activePage === 'khata' && <KhataPage onNavigate={handleNavigate} />}
             {activePage === 'history' && <HistoryPage />}
             {activePage === 'settings' && <SettingsPage />}
           </Suspense>

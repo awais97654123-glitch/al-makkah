@@ -69,6 +69,11 @@ import type {
   ActivityLogCategory,
   ActivityLogAction,
   ShopActivityLog,
+  KhataEntry,
+  KhataSourceType,
+  KhataStatus,
+  KhataPaymentMethod,
+  KhataPaymentRecord,
 } from '../types/pos';
 import {
   FIELD_LIMITS,
@@ -174,6 +179,7 @@ interface WarmCacheSnapshot {
   warrantyClaims?: WarrantyClaim[];
   barcodeItems?: ShopBarcodeItem[];
   combinedBills?: CombinedBill[];
+  khataEntries?: KhataEntry[];
 }
 
 const PENDING_SIGNUP_STORAGE_KEY = 'al_makka_pending_signup';
@@ -295,6 +301,7 @@ interface ShopContextValue {
   warrantyClaims: WarrantyClaim[];
   barcodeItems: ShopBarcodeItem[];
   combinedBills: CombinedBill[];
+  khataEntries: KhataEntry[];
   pendingScannedBarcodes: ShopBarcodeItem[];
   enqueueBarcodeScan: (item: ShopBarcodeItem) => void;
   consumePendingBarcodeScans: () => ShopBarcodeItem[];
@@ -499,6 +506,47 @@ interface ShopContextValue {
   ) => Promise<void>;
   updateTehzabSaleNotes: (id: string, notes: string) => Promise<void>;
   deleteTehzabSale: (id: string) => Promise<void>;
+  // Customer Khata (Credit / Udhar Ledger)
+  createKhataEntry: (input: {
+    billDate?: string;
+    customerName: string;
+    mobileNumber?: string;
+    sourceType: KhataSourceType;
+    linkedDocId?: string;
+    linkedReceiptNo?: string;
+    itemSummary: string;
+    totalAmount: number;
+    paidAmount?: number;
+    initialMethod?: KhataPaymentMethod;
+    notes?: string;
+    receiptNo?: string;
+    openReceipt?: boolean;
+  }) => Promise<KhataEntry>;
+  recordKhataPayment: (input: {
+    khataId: string;
+    amount: number;
+    method?: KhataPaymentMethod;
+    date?: string;
+    note?: string;
+  }) => Promise<KhataEntry | null>;
+  clearKhataEntry: (khataId: string, options?: { method?: KhataPaymentMethod; date?: string; note?: string }) => Promise<void>;
+  settleCustomerKhata: (input: {
+    customerKey: string;
+    amount: number;
+    method?: KhataPaymentMethod;
+    date?: string;
+    note?: string;
+  }) => Promise<{ settledCount: number; appliedAmount: number }>;
+  updateKhataEntry: (
+    khataId: string,
+    input: {
+      customerName?: string;
+      mobileNumber?: string;
+      itemSummary?: string;
+      notes?: string;
+    }
+  ) => Promise<void>;
+  deleteKhataEntry: (khataId: string) => Promise<void>;
   // Terminal Sales
   createTerminalSale: (input: {
     terminalName: string;
@@ -708,6 +756,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const [combinedBills, setCombinedBills] = useState<CombinedBill[]>(
     initialWarm?.combinedBills ?? []
   );
+  const [khataEntries, setKhataEntries] = useState<KhataEntry[]>(
+    initialWarm?.khataEntries ?? []
+  );
   const [pendingScannedBarcodes, setPendingScannedBarcodes] = useState<ShopBarcodeItem[]>([]);
   const pendingScannedRef = React.useRef<ShopBarcodeItem[]>([]);
   const [activityLogs, setActivityLogs] = useState<ShopActivityLog[]>([]);
@@ -782,6 +833,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     setWarrantyClaims([]);
     setBarcodeItems([]);
     setCombinedBills([]);
+    setKhataEntries([]);
     setActivityLogs([]);
     setPendingScannedBarcodes([]);
     setActiveReceiptState(null);
@@ -1072,6 +1124,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           warrantyClaims: warrantyClaims.slice(0, WARM_CACHE_MAX_ITEMS),
           barcodeItems: barcodeItems.slice(0, WARM_CACHE_MAX_ITEMS),
           combinedBills: combinedBills.slice(0, WARM_CACHE_MAX_ITEMS),
+          khataEntries: khataEntries.slice(0, WARM_CACHE_MAX_ITEMS),
         };
         saveRollingRecoverySnapshot(uid, snap);
         const snapCount = countSnapshotRecords(snap);
@@ -1115,6 +1168,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     warrantyClaims,
     barcodeItems,
     combinedBills,
+    khataEntries,
   ]);
 
   // 1. Auth state observer + mobile PWA Google redirect completion
@@ -1156,6 +1210,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
             setWarrantyClaims(warm.warrantyClaims ?? []);
             setBarcodeItems(warm.barcodeItems ?? []);
             setCombinedBills(warm.combinedBills ?? []);
+            setKhataEntries(warm.khataEntries ?? []);
           }
         } else {
           preMergeLocalSnapRef.current = { uid: '', snap: null };
@@ -1359,6 +1414,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const claimsPath = `shops/${uid}/warrantyClaims`;
     const barcodesPath = `shops/${uid}/barcodeItems`;
     const combinedPath = `shops/${uid}/combinedBills`;
+    const khataPath = `shops/${uid}/khata`;
     const logsPath = `shops/${uid}/activityLogs`;
 
     const unsubProfile = onSnapshot(
@@ -1560,6 +1616,23 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       }
     );
 
+    const unsubKhata = onSnapshot(
+      query(collection(db, khataPath), where('ownerId', '==', uid)),
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        reportSyncSnapshot('khata', snapshot.metadata, generation);
+        const items = snapshot.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<KhataEntry, 'id'>),
+        }));
+        setKhataEntries(sortByCreatedAtDesc(items));
+      },
+      (error) => {
+        reportSyncError('khata', error, generation);
+        captureFirestoreError(error, OperationType.LIST, khataPath);
+      }
+    );
+
     // Defer non-critical audit log subscription slightly so core POS collections hydrate first
     let unsubLogs: (() => void) | null = null;
     const logsTimer = window.setTimeout(() => {
@@ -1600,6 +1673,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       unsubClaims();
       unsubBarcodes();
       unsubCombined();
+      unsubKhata();
       unsubLogs?.();
     };
   }, [
@@ -4408,7 +4482,347 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   };
 
   // =========================================================================
-  // Universal QR Bill Lookup (Combined Bills, Battery Sales, Charging, Returns, Tehzab, Claims)
+  // Customer Khata (Credit / Udhar Ledger) — Real-Time Synced
+  // =========================================================================
+
+  const createKhataEntry: ShopContextValue['createKhataEntry'] = async (input) => {
+    const activeUser = await resolveActiveUser();
+    const uid = activeUser.uid;
+    const khataId = generateDocId('kht');
+    const billDate = ensureValidDate(input.billDate || getTodayDateString());
+    const customerName =
+      sanitizeText(input.customerName || 'Walk-in Customer', FIELD_LIMITS.customerName) ||
+      'Walk-in Customer';
+    const mobileNumber = sanitizeText(input.mobileNumber || '', FIELD_LIMITS.mobileNumber);
+    const totalAmount = clampNumber(Math.round((Number(input.totalAmount) || 0) * 100) / 100, 0, 100000000);
+    const paidAmount = clampNumber(Math.round((Number(input.paidAmount) || 0) * 100) / 100, 0, totalAmount);
+    const remainingAmount = Math.max(0, Math.round((totalAmount - paidAmount) * 100) / 100);
+    const status: KhataStatus =
+      remainingAmount <= 0 ? 'cleared' : paidAmount > 0 ? 'partial' : 'pending';
+    const receiptNo =
+      sanitizeId(input.receiptNo || '', FIELD_LIMITS.receiptNo) || generateReceiptNo('KHT');
+    const itemSummary =
+      sanitizeText(input.itemSummary || 'Credit Bill', FIELD_LIMITS.notes) || 'Credit Bill';
+    const notes = sanitizeText(input.notes || '', FIELD_LIMITS.notes);
+    const linkedDocId = sanitizeId(input.linkedDocId || '');
+    const linkedReceiptNo = sanitizeText(input.linkedReceiptNo || '', FIELD_LIMITS.receiptNo);
+    const clearedDate = status === 'cleared' ? billDate : '';
+
+    const payments: KhataPaymentRecord[] =
+      paidAmount > 0
+        ? [
+            {
+              id: generateDocId('pay'),
+              date: billDate,
+              amount: paidAmount,
+              method: input.initialMethod || 'cash',
+              note: 'Initial payment at bill time',
+              recordedAt: new Date().toISOString(),
+            },
+          ]
+        : [];
+
+    const payload = {
+      ownerId: uid,
+      receiptNo,
+      billDate,
+      customerName,
+      mobileNumber,
+      sourceType: input.sourceType,
+      linkedDocId,
+      linkedReceiptNo,
+      itemSummary,
+      totalAmount,
+      paidAmount,
+      remainingAmount,
+      status,
+      payments,
+      notes,
+      clearedDate,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
+    const optimisticEntry: KhataEntry = {
+      id: khataId,
+      ...payload,
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    };
+
+    setKhataEntries((prev) => [optimisticEntry, ...prev.filter((k) => k.id !== khataId)]);
+
+    const path = `shops/${uid}/khata/${khataId}`;
+    setDoc(doc(db, `shops/${uid}/khata`, khataId), payload).catch((error) => {
+      setKhataEntries((prev) => prev.filter((k) => k.id !== khataId));
+      captureFirestoreError(error, OperationType.CREATE, path);
+      notify('error', 'Failed to save Khata entry to cloud. Please check connection.');
+    });
+
+    void logActivity({
+      category: 'khata',
+      action: 'khata_create',
+      title: `Khata Added: ${customerName}`,
+      detail: `${itemSummary} · Remaining ${remainingAmount} (Total ${totalAmount})`,
+      refNo: linkedReceiptNo || receiptNo,
+    });
+
+    return optimisticEntry;
+  };
+
+  const recordKhataPayment: ShopContextValue['recordKhataPayment'] = async (input) => {
+    const activeUser = await resolveActiveUser();
+    const uid = activeUser.uid;
+    const target = khataEntries.find((k) => k.id === input.khataId);
+    if (!target) {
+      notify('error', 'Khata bill not found.');
+      return null;
+    }
+    const payAmt = clampNumber(
+      Math.round((Number(input.amount) || 0) * 100) / 100,
+      0,
+      Math.max(0, target.remainingAmount)
+    );
+    if (payAmt <= 0) {
+      notify('error', 'Enter a valid payment amount greater than zero.');
+      return null;
+    }
+    const payDate = ensureValidDate(input.date || getTodayDateString());
+    const newPayment: KhataPaymentRecord = {
+      id: generateDocId('pay'),
+      date: payDate,
+      amount: payAmt,
+      method: input.method || 'cash',
+      note: sanitizeText(input.note || '', 160),
+      recordedAt: new Date().toISOString(),
+    };
+    const nextPayments = [...(Array.isArray(target.payments) ? target.payments : []), newPayment].slice(-50);
+    const nextPaid = Math.min(target.totalAmount, Math.round((target.paidAmount + payAmt) * 100) / 100);
+    const nextRemaining = Math.max(0, Math.round((target.totalAmount - nextPaid) * 100) / 100);
+    const nextStatus: KhataStatus =
+      nextRemaining <= 0 ? 'cleared' : nextPaid > 0 ? 'partial' : 'pending';
+    const nextClearedDate = nextStatus === 'cleared' ? payDate : '';
+
+    const updatedEntry: KhataEntry = {
+      ...target,
+      paidAmount: nextPaid,
+      remainingAmount: nextRemaining,
+      status: nextStatus,
+      payments: nextPayments,
+      clearedDate: nextClearedDate,
+      updatedAt: Timestamp.now(),
+    };
+
+    setKhataEntries((prev) => prev.map((k) => (k.id === target.id ? updatedEntry : k)));
+
+    const path = `shops/${uid}/khata/${target.id}`;
+    updateDoc(doc(db, `shops/${uid}/khata`, target.id), {
+      paidAmount: nextPaid,
+      remainingAmount: nextRemaining,
+      status: nextStatus,
+      payments: nextPayments,
+      clearedDate: nextClearedDate,
+      updatedAt: serverTimestamp(),
+    }).catch((error) => {
+      setKhataEntries((prev) => prev.map((k) => (k.id === target.id ? target : k)));
+      captureFirestoreError(error, OperationType.UPDATE, path);
+      notify('error', 'Failed to update Khata payment in cloud.');
+    });
+
+    void logActivity({
+      category: 'khata',
+      action: nextStatus === 'cleared' ? 'khata_clear' : 'khata_payment',
+      title:
+        nextStatus === 'cleared'
+          ? `Khata Cleared: ${target.customerName}`
+          : `Khata Payment: ${target.customerName}`,
+      detail: `Received ${payAmt} (${input.method || 'cash'}) · Remaining ${nextRemaining}`,
+      refNo: target.linkedReceiptNo || target.receiptNo,
+    });
+
+    notify(
+      'success',
+      nextStatus === 'cleared'
+        ? `${target.customerName} ka bill mukammal clear ho gaya!`
+        : `${payAmt.toLocaleString()} wasool ho gaya. Baqi: ${nextRemaining.toLocaleString()}`
+    );
+
+    return updatedEntry;
+  };
+
+  const clearKhataEntry: ShopContextValue['clearKhataEntry'] = async (khataId, options) => {
+    const target = khataEntries.find((k) => k.id === khataId);
+    if (!target || target.remainingAmount <= 0) return;
+    await recordKhataPayment({
+      khataId,
+      amount: target.remainingAmount,
+      method: options?.method || 'cash',
+      date: options?.date || getTodayDateString(),
+      note: options?.note || 'Full bill cleared',
+    });
+  };
+
+  const settleCustomerKhata: ShopContextValue['settleCustomerKhata'] = async (input) => {
+    const activeUser = await resolveActiveUser();
+    const uid = activeUser.uid;
+    let remainingToApply = clampNumber(Math.round((Number(input.amount) || 0) * 100) / 100, 0, 100000000);
+    if (remainingToApply <= 0) return { settledCount: 0, appliedAmount: 0 };
+
+    const payDate = ensureValidDate(input.date || getTodayDateString());
+    const openBills = khataEntries
+      .filter((k) => {
+        const key = `${k.customerName.trim().toLowerCase()}|${k.mobileNumber.replace(/\D/g, '')}`;
+        return key === input.customerKey && k.remainingAmount > 0;
+      })
+      .sort((a, b) => a.billDate.localeCompare(b.billDate));
+
+    if (openBills.length === 0) return { settledCount: 0, appliedAmount: 0 };
+
+    const batch = writeBatch(db);
+    const updatedById = new Map<string, KhataEntry>();
+    let appliedTotal = 0;
+
+    for (const bill of openBills) {
+      if (remainingToApply <= 0) break;
+      const chunk = Math.min(bill.remainingAmount, remainingToApply);
+      const roundedChunk = Math.round(chunk * 100) / 100;
+      if (roundedChunk <= 0) continue;
+
+      const newPay: KhataPaymentRecord = {
+        id: generateDocId('pay'),
+        date: payDate,
+        amount: roundedChunk,
+        method: input.method || 'cash',
+        note: sanitizeText(input.note || 'Customer account payment', 160),
+        recordedAt: new Date().toISOString(),
+      };
+      const nextPayments = [...(Array.isArray(bill.payments) ? bill.payments : []), newPay].slice(-50);
+      const nextPaid = Math.min(bill.totalAmount, Math.round((bill.paidAmount + roundedChunk) * 100) / 100);
+      const nextRemaining = Math.max(0, Math.round((bill.totalAmount - nextPaid) * 100) / 100);
+      const nextStatus: KhataStatus =
+        nextRemaining <= 0 ? 'cleared' : nextPaid > 0 ? 'partial' : 'pending';
+      const nextClearedDate = nextStatus === 'cleared' ? payDate : '';
+
+      const updated: KhataEntry = {
+        ...bill,
+        paidAmount: nextPaid,
+        remainingAmount: nextRemaining,
+        status: nextStatus,
+        payments: nextPayments,
+        clearedDate: nextClearedDate,
+        updatedAt: Timestamp.now(),
+      };
+      updatedById.set(bill.id, updated);
+      batch.update(doc(db, `shops/${uid}/khata`, bill.id), {
+        paidAmount: nextPaid,
+        remainingAmount: nextRemaining,
+        status: nextStatus,
+        payments: nextPayments,
+        clearedDate: nextClearedDate,
+        updatedAt: serverTimestamp(),
+      });
+
+      remainingToApply = Math.round((remainingToApply - roundedChunk) * 100) / 100;
+      appliedTotal = Math.round((appliedTotal + roundedChunk) * 100) / 100;
+    }
+
+    if (updatedById.size === 0) return { settledCount: 0, appliedAmount: 0 };
+
+    const previousSnapshot = khataEntries;
+    setKhataEntries((prev) => prev.map((k) => updatedById.get(k.id) || k));
+
+    batch.commit().catch((error) => {
+      setKhataEntries(previousSnapshot);
+      captureFirestoreError(error, OperationType.WRITE, `shops/${uid}/khata`);
+      notify('error', 'Failed to settle Khata bills in cloud.');
+    });
+
+    const sampleName = openBills[0].customerName;
+    void logActivity({
+      category: 'khata',
+      action: 'khata_payment',
+      title: `Khata Settle: ${sampleName}`,
+      detail: `Received ${appliedTotal} across ${updatedById.size} bill(s)`,
+      refNo: openBills[0].receiptNo,
+    });
+
+    notify(
+      'success',
+      `${sampleName}: ${appliedTotal.toLocaleString()} wasool ho gaya (${updatedById.size} bill update hue).`
+    );
+
+    return { settledCount: updatedById.size, appliedAmount: appliedTotal };
+  };
+
+  const updateKhataEntry: ShopContextValue['updateKhataEntry'] = async (khataId, input) => {
+    const activeUser = await resolveActiveUser();
+    const uid = activeUser.uid;
+    const target = khataEntries.find((k) => k.id === khataId);
+    if (!target) return;
+    const nextCustomer =
+      sanitizeText(input.customerName ?? target.customerName, FIELD_LIMITS.customerName) ||
+      target.customerName;
+    const nextMobile = sanitizeText(input.mobileNumber ?? target.mobileNumber, FIELD_LIMITS.mobileNumber);
+    const nextSummary =
+      sanitizeText(input.itemSummary ?? target.itemSummary, FIELD_LIMITS.notes) ||
+      target.itemSummary;
+    const nextNotes = sanitizeText(input.notes ?? target.notes, FIELD_LIMITS.notes);
+
+    setKhataEntries((prev) =>
+      prev.map((k) =>
+        k.id === khataId
+          ? { ...k, customerName: nextCustomer, mobileNumber: nextMobile, itemSummary: nextSummary, notes: nextNotes, updatedAt: Timestamp.now() }
+          : k
+      )
+    );
+
+    updateDoc(doc(db, `shops/${uid}/khata`, khataId), {
+      customerName: nextCustomer,
+      mobileNumber: nextMobile,
+      itemSummary: nextSummary,
+      notes: nextNotes,
+      updatedAt: serverTimestamp(),
+    }).catch((error) => {
+      setKhataEntries((prev) => prev.map((k) => (k.id === khataId ? target : k)));
+      captureFirestoreError(error, OperationType.UPDATE, `shops/${uid}/khata/${khataId}`);
+      notify('error', 'Failed to update Khata entry.');
+    });
+
+    void logActivity({
+      category: 'khata',
+      action: 'khata_edit',
+      title: `Khata Edited: ${nextCustomer}`,
+      detail: nextSummary,
+      refNo: target.linkedReceiptNo || target.receiptNo,
+    });
+    notify('success', 'Khata entry updated.');
+  };
+
+  const deleteKhataEntry: ShopContextValue['deleteKhataEntry'] = async (khataId) => {
+    const activeUser = await resolveActiveUser();
+    const uid = activeUser.uid;
+    const target = khataEntries.find((k) => k.id === khataId);
+    if (!target) return;
+    setKhataEntries((prev) => prev.filter((k) => k.id !== khataId));
+
+    deleteDoc(doc(db, `shops/${uid}/khata`, khataId)).catch((error) => {
+      setKhataEntries((prev) => [target, ...prev]);
+      captureFirestoreError(error, OperationType.DELETE, `shops/${uid}/khata/${khataId}`);
+      notify('error', 'Failed to delete Khata entry.');
+    });
+
+    void logActivity({
+      category: 'khata',
+      action: 'khata_delete',
+      title: `Khata Deleted: ${target.customerName}`,
+      detail: `${target.itemSummary} · Remaining ${target.remainingAmount}`,
+      refNo: target.linkedReceiptNo || target.receiptNo,
+    });
+    notify('info', 'Khata entry deleted.');
+  };
+
+  // =========================================================================
+  // Universal QR Bill Lookup (Combined Bills, Battery Sales, Charging, Returns, Tehzab, Claims, Khata)
   // =========================================================================
 
   const findBillByScan = useCallback(
@@ -4419,7 +4833,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       const extracted = extractReceiptNoFromScan(cleaned);
       const needle = (extracted || cleaned).toLowerCase();
 
-      // Exact receiptNo match across all 6 bill collections first (Combined POS bills first)
+      // Exact receiptNo match across all bill collections first (Combined POS bills first)
       const exactCombined = combinedBills.find((b) => b.receiptNo.toLowerCase() === needle);
       if (exactCombined) return { kind: 'combined', data: exactCombined };
 
@@ -4503,6 +4917,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const existingBarcodeIds = new Set(barcodeItems.map((b) => b.id));
     const existingCombinedIds = new Set(combinedBills.map((b) => b.id));
     const existingClaimIds = new Set(warrantyClaims.map((w) => w.id));
+    const existingKhataIds = new Set(khataEntries.map((k) => k.id));
 
     const buildPaymentRestoreFields = (rec: {
       paidCash?: number;
@@ -4929,6 +5344,49 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
             paymentStatus: cb.paymentStatus === 'pending' ? 'pending' : 'paid',
             ...buildPaymentRestoreFields(cb),
             notes: sanitizeText(cb.notes || '', FIELD_LIMITS.notes),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+        });
+      }
+    }
+
+    // 8b. Customer Khata Entries
+    if (effectiveScope.khataEntries !== false) {
+      for (const kh of backup.collections.khataEntries || []) {
+        const cleanId = sanitizeId(kh.id || '') || generateDocId('kht');
+        if (existingKhataIds.has(cleanId)) {
+          skippedCount++;
+          continue;
+        }
+        const totalAmount = clampNumber(Number(kh.totalAmount) || 0, 0, 100000000);
+        const paidAmount = clampNumber(Number(kh.paidAmount) || 0, 0, totalAmount);
+        const remainingAmount = Math.max(0, Math.round((totalAmount - paidAmount) * 100) / 100);
+        const status: KhataStatus =
+          remainingAmount <= 0 ? 'cleared' : paidAmount > 0 ? 'partial' : 'pending';
+        const billDate = ensureValidDate(kh.billDate);
+        createOps.push({
+          refPath: `shops/${uid}/khata`,
+          id: cleanId,
+          data: {
+            ownerId: uid,
+            receiptNo: sanitizeId(kh.receiptNo || '') || generateReceiptNo('KHT'),
+            billDate,
+            customerName: sanitizeText(kh.customerName || 'Customer', FIELD_LIMITS.customerName) || 'Customer',
+            mobileNumber: sanitizeText(kh.mobileNumber || '', FIELD_LIMITS.mobileNumber),
+            sourceType: (['battery', 'tehzab', 'charging', 'manual'].includes(kh.sourceType)
+              ? kh.sourceType
+              : 'manual') as KhataSourceType,
+            linkedDocId: sanitizeId(kh.linkedDocId || ''),
+            linkedReceiptNo: sanitizeText(kh.linkedReceiptNo || '', FIELD_LIMITS.receiptNo),
+            itemSummary: sanitizeText(kh.itemSummary || 'Credit Bill', FIELD_LIMITS.notes) || 'Credit Bill',
+            totalAmount,
+            paidAmount,
+            remainingAmount,
+            status,
+            payments: Array.isArray(kh.payments) ? kh.payments.slice(0, 50) : [],
+            notes: sanitizeText(kh.notes || '', FIELD_LIMITS.notes),
+            clearedDate: status === 'cleared' ? ensureValidDate(kh.clearedDate || billDate) : '',
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           },
@@ -5457,6 +5915,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     expenses,
     barcodeItems,
     combinedBills,
+    khataEntries,
     warrantyClaims,
     activityLogs,
   });
@@ -5471,6 +5930,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     expenses,
     barcodeItems,
     combinedBills,
+    khataEntries,
     warrantyClaims,
     activityLogs,
   };
@@ -5490,6 +5950,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       expenses: cur.expenses,
       barcodeItems: cur.barcodeItems,
       combinedBills: cur.combinedBills,
+      khataEntries: cur.khataEntries,
       warrantyClaims: cur.warrantyClaims,
       activityLogs: cur.activityLogs,
     });
@@ -5780,6 +6241,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       expenses.length,
       barcodeItems.length,
       combinedBills.length,
+      khataEntries.length,
       warrantyClaims.length,
       inventory[0]?.id ?? '',
       sales[0]?.id ?? '',
@@ -5789,6 +6251,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       tehzabSales[0]?.id ?? '',
       terminalSales[0]?.id ?? '',
       combinedBills[0]?.id ?? '',
+      khataEntries[0]?.id ?? '',
+      khataEntries[0]?.remainingAmount ?? 0,
     ].join('|');
   }, [
     shopProfile,
@@ -5801,6 +6265,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     expenses,
     barcodeItems,
     combinedBills,
+    khataEntries,
     warrantyClaims,
   ]);
 
@@ -5925,6 +6390,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       warrantyClaims,
       barcodeItems,
       combinedBills,
+      khataEntries,
       pendingScannedBarcodes,
       enqueueBarcodeScan,
       consumePendingBarcodeScans,
@@ -5967,6 +6433,12 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       updateTehzabSale,
       updateTehzabSaleNotes,
       deleteTehzabSale,
+      createKhataEntry,
+      recordKhataPayment,
+      clearKhataEntry,
+      settleCustomerKhata,
+      updateKhataEntry,
+      deleteKhataEntry,
       createTerminalSale,
       updateTerminalSale,
       deleteTerminalSale,
@@ -6035,6 +6507,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       warrantyClaims,
       barcodeItems,
       combinedBills,
+      khataEntries,
       pendingScannedBarcodes,
       activeReceipt,
       autoPrintReceipt,

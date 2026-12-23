@@ -12,6 +12,10 @@ import {
   History,
   TrendingUp,
   Layers,
+  BookOpen,
+  Clock,
+  CalendarDays,
+  AlertTriangle,
 } from 'lucide-react';
 import { useShop } from '../context/ShopContext';
 import type { NavPage } from '../types/pos';
@@ -34,7 +38,7 @@ interface DashboardPageProps {
   onOpenBillInScanner: (receiptNo: string) => void;
 }
 
-type DatePreset = 'daily' | 'weekly' | 'monthly' | 'custom';
+type DatePreset = 'daily' | 'weekly' | 'monthly' | 'all' | 'custom';
 type ProfitStreamFocus = 'all' | 'selling' | 'tehzab' | 'charging' | 'other';
 
 function getDateParts(dateStr: string) {
@@ -67,6 +71,77 @@ function getMonthBounds(dateStr: string): { start: string; end: string; label: s
   };
 }
 
+function extractTimestampMs(ts: unknown): number | null {
+  if (!ts) return null;
+  if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+  if (typeof ts === 'string') {
+    const parsed = Date.parse(ts);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  if (typeof ts === 'object') {
+    const maybe = ts as { toMillis?: () => number; seconds?: number; nanoseconds?: number };
+    if (typeof maybe.toMillis === 'function') {
+      const ms = maybe.toMillis();
+      return Number.isFinite(ms) ? ms : null;
+    }
+    if (typeof maybe.seconds === 'number' && Number.isFinite(maybe.seconds)) {
+      return maybe.seconds * 1000 + Math.floor((maybe.nanoseconds || 0) / 1e6);
+    }
+  }
+  return null;
+}
+
+function formatTime12h(ms: number | null): string {
+  if (ms === null) return '--:--';
+  const d = new Date(ms);
+  return d.toLocaleTimeString('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  });
+}
+
+function formatHourShort(hour: number): string {
+  const h = ((hour % 24) + 24) % 24;
+  if (h === 0) return '12a';
+  if (h < 12) return `${h}a`;
+  if (h === 12) return '12p';
+  return `${h - 12}p`;
+}
+
+function isValidYMD(value: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+interface DaySummaryRow {
+  date: string;
+  billsCount: number;
+  batteryRevenue: number;
+  batteryProfit: number;
+  tehzabIncome: number;
+  chargingIncome: number;
+  terminalIncome: number;
+  expenses: number;
+  refunds: number;
+  khataDue: number;
+  khataRecovered: number;
+  netProfit: number;
+}
+
+interface TimelineActivityItem {
+  id: string;
+  kind: 'battery' | 'tehzab' | 'charging' | 'terminal' | 'return' | 'expense' | 'khata_new' | 'khata_pay';
+  label: string;
+  title: string;
+  subtitle: string;
+  receiptNo: string;
+  amount: number;
+  sign: '+' | '-' | 'info';
+  timestampMs: number | null;
+  hour: number | null;
+  canOpenInScanner: boolean;
+}
+
 export const DashboardPage = React.memo(function DashboardPage({
   onNavigate,
   onOpenScanner,
@@ -81,6 +156,7 @@ export const DashboardPage = React.memo(function DashboardPage({
     tehzabSales,
     terminalSales,
     expenses,
+    khataEntries,
     logActivity,
   } = useShop();
 
@@ -91,34 +167,72 @@ export const DashboardPage = React.memo(function DashboardPage({
   const [endDate, setEndDate] = useState<string>(todayStr);
   const [activeStream, setActiveStream] = useState<ProfitStreamFocus>('all');
   const [chartMode, setChartMode] = useState<'trend' | 'comparison'>('trend');
+  const [timelineDate, setTimelineDate] = useState<string>(todayStr);
+  const [activeDaysOnly, setActiveDaysOnly] = useState<boolean>(true);
+  const [showAllDayRows, setShowAllDayRows] = useState<boolean>(false);
 
   const currency = shopProfile?.currency || 'Rs.';
 
+  // Compute true earliest and latest record dates for "All Time" view
+  const allTimeBounds = useMemo(() => {
+    let min = todayStr;
+    let max = todayStr;
+    const consider = (d: string) => {
+      if (!isValidYMD(d)) return;
+      if (d < min) min = d;
+      if (d > max) max = d;
+    };
+    for (const s of sales) consider(s.saleDate);
+    for (const c of chargingTickets) consider(c.dropDate);
+    for (const t of tehzabSales) consider(t.saleDate);
+    for (const trm of terminalSales) consider(trm.saleDate);
+    for (const r of returns) consider(r.returnDate);
+    for (const exp of expenses) consider(exp.expenseDate);
+    for (const k of khataEntries) {
+      consider(k.billDate);
+      for (const p of k.payments || []) consider(p.date);
+    }
+    return { start: min, end: max };
+  }, [sales, chargingTickets, tehzabSales, terminalSales, returns, expenses, khataEntries, todayStr]);
+
   // Normalize range so start <= end always holds
   const { rangeStart, rangeEnd } = useMemo(() => {
+    if (preset === 'all') {
+      return { rangeStart: allTimeBounds.start, rangeEnd: allTimeBounds.end };
+    }
     if (startDate <= endDate) return { rangeStart: startDate, rangeEnd: endDate };
     return { rangeStart: endDate, rangeEnd: startDate };
-  }, [startDate, endDate]);
+  }, [preset, allTimeBounds, startDate, endDate]);
 
   const handleSelectPreset = useCallback(
     (next: Exclude<DatePreset, 'custom'>) => {
       const anchor = getTodayDateString();
       setPreset(next);
+      setShowAllDayRows(false);
       if (next === 'daily') {
         setStartDate(anchor);
         setEndDate(anchor);
+        setTimelineDate(anchor);
         return;
       }
       if (next === 'weekly') {
         setStartDate(getWeekStart(anchor));
         setEndDate(anchor);
+        setTimelineDate(anchor);
+        return;
+      }
+      if (next === 'all') {
+        setStartDate(allTimeBounds.start);
+        setEndDate(allTimeBounds.end);
+        setTimelineDate(anchor);
         return;
       }
       const bounds = getMonthBounds(anchor);
       setStartDate(bounds.start);
       setEndDate(bounds.end);
+      setTimelineDate(anchor <= bounds.end ? anchor : bounds.end);
     },
-    []
+    [allTimeBounds]
   );
 
   const handleStartDateChange = useCallback((value: string) => {
@@ -133,6 +247,7 @@ export const DashboardPage = React.memo(function DashboardPage({
     setEndDate(value);
     setPreset('custom');
     setStartDate((prev) => (value < prev ? value : prev));
+    setTimelineDate(value);
   }, []);
 
   const computeRangeFinancials = useCallback(
@@ -200,6 +315,23 @@ export const DashboardPage = React.memo(function DashboardPage({
         }
       }
 
+      let khataIssued = 0;
+      let khataDueInRange = 0;
+      let khataCount = 0;
+      let khataRecoveredInRange = 0;
+      for (const k of khataEntries) {
+        if (k.billDate >= from && k.billDate <= to) {
+          khataIssued += k.totalAmount;
+          khataDueInRange += Math.max(0, k.remainingAmount);
+          khataCount += 1;
+        }
+        for (const p of k.payments || []) {
+          if (p.date >= from && p.date <= to) {
+            khataRecoveredInRange += p.amount;
+          }
+        }
+      }
+
       const grossRevenue = batteryRevenue + chargingIncome + tehzabIncome + terminalIncome;
       const otherNet = terminalIncome - totalExpenses - totalRefunds;
       const otherCount = terminalCount + expensesCount + returnsCount;
@@ -225,6 +357,10 @@ export const DashboardPage = React.memo(function DashboardPage({
         returnsCount,
         totalExpenses,
         expensesCount,
+        khataIssued,
+        khataDueInRange,
+        khataRecoveredInRange,
+        khataCount,
         otherNet,
         otherCount,
         grossRevenue,
@@ -233,10 +369,10 @@ export const DashboardPage = React.memo(function DashboardPage({
         totalOrdersCount,
       };
     },
-    [sales, inventory, chargingTickets, tehzabSales, terminalSales, returns, expenses]
+    [sales, inventory, chargingTickets, tehzabSales, terminalSales, returns, expenses, khataEntries]
   );
 
-  // Quick Benchmarks (Today, Last 7 Days, This Month)
+  // Quick Benchmarks (Today, Last 7 Days, This Month, All Time)
   const benchmarks = useMemo(() => {
     const weekStart = getWeekStart(todayStr);
     const month = getMonthBounds(todayStr);
@@ -244,12 +380,63 @@ export const DashboardPage = React.memo(function DashboardPage({
       today: computeRangeFinancials(todayStr, todayStr),
       weekly: computeRangeFinancials(weekStart, todayStr),
       monthly: computeRangeFinancials(month.start, month.end),
+      allTime: computeRangeFinancials(allTimeBounds.start, allTimeBounds.end),
       weekStart,
       monthStart: month.start,
       monthEnd: month.end,
       monthLabel: month.label,
     };
-  }, [computeRangeFinancials, todayStr]);
+  }, [computeRangeFinancials, todayStr, allTimeBounds]);
+
+  // Overall Live Khata / Market Udhar Health (independent of date filter)
+  const khataHealth = useMemo(() => {
+    let totalDue = 0;
+    let totalRecovered = 0;
+    let openBills = 0;
+    let clearedBills = 0;
+    const customerMap = new Map<
+      string,
+      { name: string; mobile: string; due: number; openCount: number; lastDate: string }
+    >();
+
+    for (const k of khataEntries) {
+      totalRecovered += Math.max(0, k.paidAmount);
+      if (k.status === 'cleared' || k.remainingAmount <= 0) {
+        clearedBills += 1;
+      } else {
+        openBills += 1;
+        totalDue += Math.max(0, k.remainingAmount);
+        const key = (k.mobileNumber || k.customerName || 'Walk-in').trim().toLowerCase();
+        const existing = customerMap.get(key);
+        if (existing) {
+          existing.due += Math.max(0, k.remainingAmount);
+          existing.openCount += 1;
+          if (k.billDate > existing.lastDate) existing.lastDate = k.billDate;
+        } else {
+          customerMap.set(key, {
+            name: k.customerName || 'Walk-in Customer',
+            mobile: k.mobileNumber || '',
+            due: Math.max(0, k.remainingAmount),
+            openCount: 1,
+            lastDate: k.billDate,
+          });
+        }
+      }
+    }
+
+    const topPending = Array.from(customerMap.values())
+      .sort((a, b) => b.due - a.due)
+      .slice(0, 5);
+
+    return {
+      totalDue,
+      totalRecovered,
+      openBills,
+      clearedBills,
+      pendingCustomersCount: customerMap.size,
+      topPending,
+    };
+  }, [khataEntries]);
 
   // Active Date Range Financials + Live Inventory / Charging counts
   const stats = useMemo(() => {
@@ -283,6 +470,15 @@ export const DashboardPage = React.memo(function DashboardPage({
       readyChargingCount,
     };
   }, [computeRangeFinancials, rangeStart, rangeEnd, inventory, chargingTickets]);
+
+  const lowStockList = useMemo(
+    () =>
+      inventory
+        .filter((i) => i.quantity <= i.minStockAlert)
+        .sort((a, b) => a.quantity - b.quantity)
+        .slice(0, 6),
+    [inventory]
+  );
 
   // Pick metric & color for the single Net Profit Graph based on active category box
   const streamMeta = useMemo(() => {
@@ -325,7 +521,7 @@ export const DashboardPage = React.memo(function DashboardPage({
     }
   }, [activeStream]);
 
-  // Build day-by-day timeline for the selected range (if single day selected, plot 7-day trend ending on that day so the graph shows meaningful context!)
+  // Build day-by-day timeline for the selected range
   const timelineSeries = useMemo(() => {
     const isSingleDay = rangeStart === rangeEnd;
     const trendStart = isSingleDay ? getWeekStart(rangeEnd) : rangeStart;
@@ -338,7 +534,6 @@ export const DashboardPage = React.memo(function DashboardPage({
       Math.round((endObj.getTime() - startObj.getTime()) / (1000 * 60 * 60 * 24)) + 1
     );
 
-    // Guard against huge multi-year custom spans by bucketing into days up to 90 days, else monthly buckets
     if (diffDays > 92) {
       const monthMap = new Map<
         string,
@@ -567,6 +762,372 @@ export const DashboardPage = React.memo(function DashboardPage({
     expenses,
   ]);
 
+  // Day-by-Date Summary Table (always true daily rows, newest first, for rangeStart..rangeEnd)
+  const dayByDateData = useMemo(() => {
+    const map = new Map<string, DaySummaryRow>();
+    const ensure = (date: string): DaySummaryRow => {
+      let row = map.get(date);
+      if (!row) {
+        row = {
+          date,
+          billsCount: 0,
+          batteryRevenue: 0,
+          batteryProfit: 0,
+          tehzabIncome: 0,
+          chargingIncome: 0,
+          terminalIncome: 0,
+          expenses: 0,
+          refunds: 0,
+          khataDue: 0,
+          khataRecovered: 0,
+          netProfit: 0,
+        };
+        map.set(date, row);
+      }
+      return row;
+    };
+
+    // Fill blank days only when range <= 62 days and user toggled activeDaysOnly off
+    const spanDays =
+      Math.round((getDateParts(rangeEnd).getTime() - getDateParts(rangeStart).getTime()) / 86400000) + 1;
+    if (!activeDaysOnly && spanDays <= 62) {
+      const c = getDateParts(rangeStart);
+      const endObj = getDateParts(rangeEnd);
+      while (c <= endObj) {
+        ensure(formatYMD(c));
+        c.setDate(c.getDate() + 1);
+      }
+    }
+
+    for (const s of sales) {
+      if (s.saleDate >= rangeStart && s.saleDate <= rangeEnd && isValidYMD(s.saleDate)) {
+        const fin = resolveSaleFinancials(s, inventory);
+        const r = ensure(s.saleDate);
+        r.billsCount += 1;
+        r.batteryRevenue += s.totalAmount;
+        r.batteryProfit += fin.profit;
+      }
+    }
+    for (const t of tehzabSales) {
+      if (t.saleDate >= rangeStart && t.saleDate <= rangeEnd && isValidYMD(t.saleDate)) {
+        const r = ensure(t.saleDate);
+        r.billsCount += 1;
+        r.tehzabIncome += t.totalAmount;
+      }
+    }
+    for (const c of chargingTickets) {
+      if (c.dropDate >= rangeStart && c.dropDate <= rangeEnd && isValidYMD(c.dropDate)) {
+        const r = ensure(c.dropDate);
+        r.billsCount += 1;
+        r.chargingIncome += c.amount;
+      }
+    }
+    for (const trm of terminalSales) {
+      if (trm.saleDate >= rangeStart && trm.saleDate <= rangeEnd && isValidYMD(trm.saleDate)) {
+        const r = ensure(trm.saleDate);
+        r.billsCount += 1;
+        r.terminalIncome += trm.price;
+      }
+    }
+    for (const exp of expenses) {
+      if (exp.expenseDate >= rangeStart && exp.expenseDate <= rangeEnd && isValidYMD(exp.expenseDate)) {
+        const r = ensure(exp.expenseDate);
+        r.expenses += exp.amount;
+      }
+    }
+    for (const ret of returns) {
+      if (ret.returnDate >= rangeStart && ret.returnDate <= rangeEnd && isValidYMD(ret.returnDate)) {
+        const r = ensure(ret.returnDate);
+        r.refunds += ret.refundAmount;
+      }
+    }
+    for (const k of khataEntries) {
+      if (k.billDate >= rangeStart && k.billDate <= rangeEnd && isValidYMD(k.billDate)) {
+        const r = ensure(k.billDate);
+        r.khataDue += Math.max(0, k.remainingAmount);
+      }
+      for (const p of k.payments || []) {
+        if (p.date >= rangeStart && p.date <= rangeEnd && isValidYMD(p.date)) {
+          const r = ensure(p.date);
+          r.khataRecovered += p.amount;
+        }
+      }
+    }
+
+    const rows = Array.from(map.values())
+      .map((r) => ({
+        ...r,
+        netProfit:
+          r.batteryProfit + r.tehzabIncome + r.chargingIncome + r.terminalIncome - r.expenses - r.refunds,
+      }))
+      .sort((a, b) => b.date.localeCompare(a.date));
+
+    const totals = rows.reduce(
+      (acc, r) => ({
+        billsCount: acc.billsCount + r.billsCount,
+        batteryRevenue: acc.batteryRevenue + r.batteryRevenue,
+        batteryProfit: acc.batteryProfit + r.batteryProfit,
+        tehzabIncome: acc.tehzabIncome + r.tehzabIncome,
+        chargingIncome: acc.chargingIncome + r.chargingIncome,
+        terminalIncome: acc.terminalIncome + r.terminalIncome,
+        expenses: acc.expenses + r.expenses,
+        refunds: acc.refunds + r.refunds,
+        khataDue: acc.khataDue + r.khataDue,
+        khataRecovered: acc.khataRecovered + r.khataRecovered,
+        netProfit: acc.netProfit + r.netProfit,
+      }),
+      {
+        billsCount: 0,
+        batteryRevenue: 0,
+        batteryProfit: 0,
+        tehzabIncome: 0,
+        chargingIncome: 0,
+        terminalIncome: 0,
+        expenses: 0,
+        refunds: 0,
+        khataDue: 0,
+        khataRecovered: 0,
+        netProfit: 0,
+      }
+    );
+
+    return { rows, totals, spanDays };
+  }, [
+    rangeStart,
+    rangeEnd,
+    activeDaysOnly,
+    sales,
+    inventory,
+    tehzabSales,
+    chargingTickets,
+    terminalSales,
+    expenses,
+    returns,
+    khataEntries,
+  ]);
+
+  const visibleDayRows = showAllDayRows ? dayByDateData.rows : dayByDateData.rows.slice(0, 31);
+
+  // Time-by-Time (Hourly breakdown + Chronological Activity Feed) for `timelineDate`
+  const dayTimeline = useMemo(() => {
+    const items: TimelineActivityItem[] = [];
+
+    for (const s of sales) {
+      if (s.saleDate !== timelineDate) continue;
+      const ms = extractTimestampMs(s.createdAt);
+      items.push({
+        id: `sale-${s.id}`,
+        kind: 'battery',
+        label: 'Battery Sale',
+        title: `${s.batteryName}${s.quantity > 1 ? ` × ${s.quantity}` : ''}`,
+        subtitle: s.customerName || 'Walk-in Customer',
+        receiptNo: s.receiptNo,
+        amount: s.totalAmount,
+        sign: '+',
+        timestampMs: ms,
+        hour: ms !== null ? new Date(ms).getHours() : null,
+        canOpenInScanner: Boolean(s.receiptNo),
+      });
+    }
+
+    for (const t of tehzabSales) {
+      if (t.saleDate !== timelineDate) continue;
+      const ms = extractTimestampMs(t.createdAt);
+      items.push({
+        id: `tehzab-${t.id}`,
+        kind: 'tehzab',
+        label: 'Tehzab',
+        title: `${t.litersLabel || `${t.litersNumeric}L`} × ${t.quantity}`,
+        subtitle: t.customerName || 'Walk-in Customer',
+        receiptNo: t.receiptNo,
+        amount: t.totalAmount,
+        sign: '+',
+        timestampMs: ms,
+        hour: ms !== null ? new Date(ms).getHours() : null,
+        canOpenInScanner: Boolean(t.receiptNo),
+      });
+    }
+
+    for (const c of chargingTickets) {
+      if (c.dropDate !== timelineDate) continue;
+      const ms = extractTimestampMs(c.createdAt);
+      items.push({
+        id: `charging-${c.id}`,
+        kind: 'charging',
+        label: 'Charging',
+        title: c.batteryName || 'Charging Job',
+        subtitle: `${c.customerName || 'Customer'} · ${c.status}`,
+        receiptNo: c.receiptNo,
+        amount: c.amount,
+        sign: '+',
+        timestampMs: ms,
+        hour: ms !== null ? new Date(ms).getHours() : null,
+        canOpenInScanner: Boolean(c.receiptNo),
+      });
+    }
+
+    for (const trm of terminalSales) {
+      if (trm.saleDate !== timelineDate) continue;
+      const ms = extractTimestampMs(trm.createdAt);
+      items.push({
+        id: `term-${trm.id}`,
+        kind: 'terminal',
+        label: 'Terminal',
+        title: trm.terminalName,
+        subtitle: trm.customerName || 'Walk-in Customer',
+        receiptNo: trm.receiptNo || '',
+        amount: trm.price,
+        sign: '+',
+        timestampMs: ms,
+        hour: ms !== null ? new Date(ms).getHours() : null,
+        canOpenInScanner: Boolean(trm.receiptNo),
+      });
+    }
+
+    for (const ret of returns) {
+      if (ret.returnDate !== timelineDate) continue;
+      const ms = extractTimestampMs(ret.createdAt);
+      items.push({
+        id: `ret-${ret.id}`,
+        kind: 'return',
+        label: 'Return',
+        title: ret.batteryName,
+        subtitle: ret.customerName || 'Customer',
+        receiptNo: ret.receiptNo,
+        amount: ret.refundAmount,
+        sign: '-',
+        timestampMs: ms,
+        hour: ms !== null ? new Date(ms).getHours() : null,
+        canOpenInScanner: Boolean(ret.receiptNo),
+      });
+    }
+
+    for (const exp of expenses) {
+      if (exp.expenseDate !== timelineDate) continue;
+      const ms = extractTimestampMs(exp.createdAt);
+      items.push({
+        id: `exp-${exp.id}`,
+        kind: 'expense',
+        label: 'Kharcha',
+        title: exp.expenseName,
+        subtitle: exp.notes || 'Daily expense',
+        receiptNo: '',
+        amount: exp.amount,
+        sign: '-',
+        timestampMs: ms,
+        hour: ms !== null ? new Date(ms).getHours() : null,
+        canOpenInScanner: false,
+      });
+    }
+
+    for (const k of khataEntries) {
+      if (k.billDate === timelineDate && k.remainingAmount > 0) {
+        const ms = extractTimestampMs(k.createdAt);
+        items.push({
+          id: `khata-new-${k.id}`,
+          kind: 'khata_new',
+          label: 'Khata Due',
+          title: k.itemSummary || 'Udhar Bill',
+          subtitle: k.customerName,
+          receiptNo: k.receiptNo,
+          amount: k.remainingAmount,
+          sign: 'info',
+          timestampMs: ms,
+          hour: ms !== null ? new Date(ms).getHours() : null,
+          canOpenInScanner: false,
+        });
+      }
+      for (const p of k.payments || []) {
+        if (p.date !== timelineDate) continue;
+        const ms = extractTimestampMs(p.recordedAt);
+        items.push({
+          id: `khata-pay-${k.id}-${p.id}`,
+          kind: 'khata_pay',
+          label: 'Khata Paid',
+          title: `${k.customerName} (${p.method})`,
+          subtitle: p.note || k.itemSummary || 'Payment received',
+          receiptNo: k.receiptNo,
+          amount: p.amount,
+          sign: '+',
+          timestampMs: ms,
+          hour: ms !== null ? new Date(ms).getHours() : null,
+          canOpenInScanner: false,
+        });
+      }
+    }
+
+    // Sort newest timestamp first; items without timestamp fall cleanly at the end
+    items.sort((a, b) => {
+      if (a.timestampMs !== null && b.timestampMs !== null) return b.timestampMs - a.timestampMs;
+      if (a.timestampMs !== null) return -1;
+      if (b.timestampMs !== null) return 1;
+      return 0;
+    });
+
+    // Hourly buckets (default 8 AM – 10 PM, expanded if any activity occurred outside)
+    const buckets = Array.from({ length: 24 }, (_, hour) => ({
+      hour,
+      revenue: 0,
+      count: 0,
+      outflow: 0,
+    }));
+
+    let minActiveHour = 8;
+    let maxActiveHour = 21;
+    let totalDaySales = 0;
+    let totalDayOut = 0;
+    let peakHour: { hour: number; revenue: number } | null = null;
+
+    for (const item of items) {
+      if (item.sign === '+') {
+        totalDaySales += item.amount;
+      } else if (item.sign === '-') {
+        totalDayOut += item.amount;
+      }
+      if (item.hour !== null) {
+        const b = buckets[item.hour];
+        b.count += 1;
+        if (item.sign === '+') {
+          b.revenue += item.amount;
+        } else if (item.sign === '-') {
+          b.outflow += item.amount;
+        }
+        if (item.hour < minActiveHour) minActiveHour = item.hour;
+        if (item.hour > maxActiveHour) maxActiveHour = item.hour;
+      }
+    }
+
+    const visibleHours = buckets.slice(minActiveHour, maxActiveHour + 1);
+    const maxHourlyValue = Math.max(
+      1,
+      ...visibleHours.map((b) => Math.max(b.revenue, b.outflow))
+    );
+
+    for (const b of buckets) {
+      if (b.revenue > 0 && (!peakHour || b.revenue > peakHour.revenue)) {
+        peakHour = { hour: b.hour, revenue: b.revenue };
+      }
+    }
+
+    return {
+      items,
+      visibleHours,
+      maxHourlyValue,
+      totalDaySales,
+      totalDayOut,
+      peakHour,
+    };
+  }, [
+    timelineDate,
+    sales,
+    tehzabSales,
+    chargingTickets,
+    terminalSales,
+    returns,
+    expenses,
+    khataEntries,
+  ]);
+
   const pickStreamValues = useCallback(
     (row: {
       overallNetProfit: number;
@@ -622,6 +1183,11 @@ export const DashboardPage = React.memo(function DashboardPage({
           label: benchmarks.monthLabel,
           fullLabel: `Monthly (${benchmarks.monthLabel})`,
           fin: benchmarks.monthly,
+        },
+        {
+          label: 'All Time',
+          fullLabel: `All Time (${formatDateDisplay(allTimeBounds.start)} – ${formatDateDisplay(allTimeBounds.end)})`,
+          fin: benchmarks.allTime,
         },
       ];
       return items.map(({ label, fullLabel, fin }) => {
@@ -699,16 +1265,19 @@ export const DashboardPage = React.memo(function DashboardPage({
         grossRevenue,
       };
     });
-  }, [chartMode, benchmarks, todayStr, timelineSeries, pickStreamValues]);
+  }, [chartMode, benchmarks, todayStr, allTimeBounds, timelineSeries, pickStreamValues]);
 
   const activeRangeLabel = useMemo(() => {
+    if (preset === 'all') {
+      return `All Time · ${formatDateDisplay(rangeStart)} – ${formatDateDisplay(rangeEnd)}`;
+    }
     if (rangeStart === rangeEnd) {
       return rangeStart === todayStr
         ? `Today · ${formatDateDisplay(rangeStart)}`
         : formatDateDisplay(rangeStart);
     }
     return `${formatDateDisplay(rangeStart)} – ${formatDateDisplay(rangeEnd)}`;
-  }, [rangeStart, rangeEnd, todayStr]);
+  }, [preset, rangeStart, rangeEnd, todayStr]);
 
   const handlePrintReport = useCallback(() => {
     void logActivity({
@@ -719,6 +1288,27 @@ export const DashboardPage = React.memo(function DashboardPage({
     });
     window.print();
   }, [logActivity, activeRangeLabel]);
+
+  const timelineKindMeta = (kind: TimelineActivityItem['kind']) => {
+    switch (kind) {
+      case 'battery':
+        return { text: 'text-blue-700', dot: 'bg-blue-600' };
+      case 'tehzab':
+        return { text: 'text-cyan-700', dot: 'bg-cyan-600' };
+      case 'charging':
+        return { text: 'text-amber-700', dot: 'bg-amber-500' };
+      case 'terminal':
+        return { text: 'text-indigo-700', dot: 'bg-indigo-600' };
+      case 'return':
+        return { text: 'text-red-700', dot: 'bg-red-600' };
+      case 'expense':
+        return { text: 'text-rose-700', dot: 'bg-rose-600' };
+      case 'khata_pay':
+        return { text: 'text-emerald-700', dot: 'bg-emerald-600' };
+      default:
+        return { text: 'text-amber-700', dot: 'bg-amber-600' };
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -734,7 +1324,7 @@ export const DashboardPage = React.memo(function DashboardPage({
         <div className="min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <h1 className="text-lg font-extrabold tracking-tight text-slate-900 font-display">
-              Net Profit Statement
+              Complete Shop Dashboard
             </h1>
             <span className="text-slate-300" aria-hidden="true">
               ·
@@ -759,6 +1349,10 @@ export const DashboardPage = React.memo(function DashboardPage({
             · Refunds{' '}
             <span className="font-mono-num font-semibold text-red-700">
               −{formatCurrency(stats.totalRefunds, currency)}
+            </span>{' '}
+            · Khata Pending{' '}
+            <span className="font-mono-num font-semibold text-amber-700">
+              {formatCurrency(khataHealth.totalDue, currency)}
             </span>
           </p>
         </div>
@@ -771,6 +1365,7 @@ export const DashboardPage = React.memo(function DashboardPage({
                 { id: 'daily', label: 'Today' },
                 { id: 'weekly', label: 'Weekly' },
                 { id: 'monthly', label: 'Monthly' },
+                { id: 'all', label: 'All Time' },
               ] as const
             ).map((item) => (
               <button
@@ -796,7 +1391,7 @@ export const DashboardPage = React.memo(function DashboardPage({
             <input
               id="dash-start"
               type="date"
-              value={startDate}
+              value={rangeStart}
               onChange={(e) => handleStartDateChange(e.target.value)}
               aria-label="Start date"
               className="bg-white border border-slate-200 rounded-md px-2 py-1 text-xs font-mono-num text-slate-800 focus:outline-none focus:border-blue-600"
@@ -807,7 +1402,7 @@ export const DashboardPage = React.memo(function DashboardPage({
             <input
               id="dash-end"
               type="date"
-              value={endDate}
+              value={rangeEnd}
               onChange={(e) => handleEndDateChange(e.target.value)}
               aria-label="End date"
               className="bg-white border border-slate-200 rounded-md px-2 py-1 text-xs font-mono-num text-slate-800 focus:outline-none focus:border-blue-600"
@@ -828,7 +1423,7 @@ export const DashboardPage = React.memo(function DashboardPage({
       {/* 3. Above-Graph Profit Statement Boxes: All, Selling, Tehzab, Charging, Other */}
       <section aria-label="Profit statement breakdown">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
-          {/* Box 1: ALL — Total Remaining Net Profit */}
+          {/* Box 1: ALL */}
           <button
             type="button"
             onClick={() => setActiveStream('all')}
@@ -874,7 +1469,7 @@ export const DashboardPage = React.memo(function DashboardPage({
             </p>
           </button>
 
-          {/* Box 2: SELLING — Battery Selling Net Profit */}
+          {/* Box 2: SELLING */}
           <button
             type="button"
             onClick={() => setActiveStream('selling')}
@@ -944,7 +1539,7 @@ export const DashboardPage = React.memo(function DashboardPage({
             </p>
           </button>
 
-          {/* Box 5: OTHER (Terminal, Kharcha & Refunds) */}
+          {/* Box 5: OTHER */}
           <button
             type="button"
             onClick={() => setActiveStream('other')}
@@ -998,8 +1593,8 @@ export const DashboardPage = React.memo(function DashboardPage({
           </div>
 
           <div className="flex flex-wrap items-center gap-4">
-            {/* Clickable Today / 7 Days / This Month Net Profit Benchmarks */}
-            <div className="flex items-center gap-5 text-xs">
+            {/* Clickable Benchmarks */}
+            <div className="flex flex-wrap items-center gap-5 text-xs">
               {(
                 [
                   {
@@ -1019,6 +1614,12 @@ export const DashboardPage = React.memo(function DashboardPage({
                     label: benchmarks.monthLabel,
                     value: benchmarks.monthly.overallNetProfit,
                     count: benchmarks.monthly.totalOrdersCount,
+                  },
+                  {
+                    id: 'all' as const,
+                    label: 'All Time Net',
+                    value: benchmarks.allTime.overallNetProfit,
+                    count: benchmarks.allTime.totalOrdersCount,
                   },
                 ]
               ).map((item) => {
@@ -1074,7 +1675,7 @@ export const DashboardPage = React.memo(function DashboardPage({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Daily / Weekly / Monthly
+                Period Compare
               </button>
             </div>
           </div>
@@ -1099,7 +1700,504 @@ export const DashboardPage = React.memo(function DashboardPage({
         </div>
       </section>
 
-      {/* 5. Below-Graph Shop Department & Operations Summary Boxes */}
+      {/* 5. Time-by-Time Hourly Activity & Chronological Log for Selected Day */}
+      <section className="grid grid-cols-1 xl:grid-cols-12 gap-5" aria-label="Time-by-time activity">
+        {/* Left: Hourly Breakdown Bars */}
+        <div className="xl:col-span-7 bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-4">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-slate-100">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 font-display flex items-center gap-2">
+                <Clock className="w-4 h-4 text-blue-600 shrink-0" />
+                Time-by-Time Activity
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                {formatDateDisplay(timelineDate)} · In{' '}
+                <span className="font-mono-num font-semibold text-emerald-700">
+                  {formatCurrency(dayTimeline.totalDaySales, currency)}
+                </span>{' '}
+                · Out{' '}
+                <span className="font-mono-num font-semibold text-rose-700">
+                  {formatCurrency(dayTimeline.totalDayOut, currency)}
+                </span>
+                {dayTimeline.peakHour
+                  ? ` · Peak ${formatHourShort(dayTimeline.peakHour.hour)}`
+                  : ''}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setTimelineDate(todayStr)}
+                className={`px-2.5 py-1.5 text-xs font-semibold rounded-md border transition-colors cursor-pointer ${
+                  timelineDate === todayStr
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                Today
+              </button>
+              <input
+                type="date"
+                value={timelineDate}
+                onChange={(e) => e.target.value && setTimelineDate(e.target.value)}
+                aria-label="Select date for time-by-time activity"
+                className="bg-slate-50 border border-slate-200 rounded-md px-2 py-1 text-xs font-mono-num text-slate-800 focus:outline-none focus:border-blue-600"
+              />
+            </div>
+          </div>
+
+          <div className="pt-2">
+            <div className="flex items-end gap-1.5 sm:gap-2 h-44 px-1">
+              {dayTimeline.visibleHours.map((b) => {
+                const inPct = Math.round((b.revenue / dayTimeline.maxHourlyValue) * 100);
+                const outPct = Math.round((b.outflow / dayTimeline.maxHourlyValue) * 100);
+                const hasAny = b.revenue > 0 || b.outflow > 0 || b.count > 0;
+                return (
+                  <div
+                    key={b.hour}
+                    title={`${formatHourShort(b.hour)}: ${b.count} entries · In ${formatCurrency(b.revenue, currency)}${b.outflow > 0 ? ` · Out ${formatCurrency(b.outflow, currency)}` : ''}`}
+                    className="flex-1 flex flex-col items-center justify-end h-full min-w-0 group"
+                  >
+                    <div className="w-full flex items-end justify-center gap-0.5 h-36">
+                      {b.revenue > 0 ? (
+                        <div
+                          className="w-full max-w-[18px] bg-blue-600 group-hover:bg-blue-700 rounded-t-sm transition-all"
+                          style={{ height: `${Math.max(8, inPct)}%` }}
+                        />
+                      ) : b.outflow === 0 ? (
+                        <div className="w-full max-w-[18px] h-1 bg-slate-100 rounded-t-sm" />
+                      ) : null}
+                      {b.outflow > 0 && (
+                        <div
+                          className="w-full max-w-[10px] bg-rose-500 rounded-t-sm transition-all"
+                          style={{ height: `${Math.max(8, outPct)}%` }}
+                        />
+                      )}
+                    </div>
+                    <span
+                      className={`text-[10px] font-mono-num mt-1.5 tabular-nums ${
+                        hasAny ? 'font-bold text-slate-800' : 'text-slate-400'
+                      }`}
+                    >
+                      {formatHourShort(b.hour)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="flex items-center justify-between text-[11px] text-slate-500 mt-3 pt-2 border-t border-slate-100">
+              <div className="flex items-center gap-4">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-blue-600" />
+                  Cash In (Sales / Charging / Khata Paid)
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-rose-500" />
+                  Out (Kharcha / Refunds)
+                </span>
+              </div>
+              <span className="font-mono-num tabular-nums">
+                {dayTimeline.items.length} entries
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Right: Chronological Timestamped Entries Feed */}
+        <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-5 flex flex-col">
+          <div className="flex items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-100">
+            <h3 className="text-sm font-bold text-slate-900 font-display">
+              Entries on {formatDateDisplay(timelineDate)}
+            </h3>
+            <span className="text-xs font-mono-num text-slate-500 tabular-nums">
+              {dayTimeline.items.length} total
+            </span>
+          </div>
+
+          {dayTimeline.items.length === 0 ? (
+            <div className="flex-1 flex flex-col items-center justify-center py-10 text-center text-xs text-slate-400">
+              No sales, charging, kharcha, or khata entries recorded on this date.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto pr-1">
+              {dayTimeline.items.map((item) => {
+                const meta = timelineKindMeta(item.kind);
+                return (
+                  <div
+                    key={item.id}
+                    className="py-2.5 flex items-start justify-between gap-3 text-xs"
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full mt-1.5 shrink-0 ${meta.dot}`}
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono-num text-[11px] font-semibold text-slate-500 tabular-nums">
+                            {formatTime12h(item.timestampMs)}
+                          </span>
+                          <span className="text-slate-300" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className={`font-semibold ${meta.text}`}>{item.label}</span>
+                          {item.canOpenInScanner && item.receiptNo && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenBillInScanner(item.receiptNo)}
+                              className="font-mono-num text-[11px] text-blue-600 hover:underline cursor-pointer"
+                            >
+                              #{item.receiptNo}
+                            </button>
+                          )}
+                        </div>
+                        <p className="font-semibold text-slate-900 truncate mt-0.5">{item.title}</p>
+                        <p className="text-[11px] text-slate-500 truncate">{item.subtitle}</p>
+                      </div>
+                    </div>
+                    <span
+                      className={`font-mono-num font-bold tabular-nums shrink-0 ${
+                        item.sign === '-'
+                          ? 'text-rose-700'
+                          : item.sign === 'info'
+                            ? 'text-amber-700'
+                            : 'text-emerald-700'
+                      }`}
+                    >
+                      {item.sign === '-' ? '−' : item.sign === '+' ? '+' : ''}
+                      {formatCurrency(item.amount, currency)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* 6. Day-by-Date Summary Table */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden" aria-label="Day-by-date summary">
+        <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 font-display flex items-center gap-2">
+              <CalendarDays className="w-4 h-4 text-slate-700 shrink-0" />
+              Day-by-Date Summary Table
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Click any date row to view its exact time-by-time activity above.
+            </p>
+          </div>
+          <div className="flex items-center gap-3 text-xs">
+            <label className="inline-flex items-center gap-1.5 text-slate-600 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={activeDaysOnly}
+                onChange={(e) => setActiveDaysOnly(e.target.checked)}
+                className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              />
+              Active days only
+            </label>
+            <span className="font-mono-num text-slate-500 tabular-nums">
+              {dayByDateData.rows.length} {dayByDateData.rows.length === 1 ? 'day' : 'days'}
+            </span>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold">
+                <th className="text-left px-4 py-2.5 whitespace-nowrap">Date</th>
+                <th className="text-right px-3 py-2.5 whitespace-nowrap">Bills</th>
+                <th className="text-right px-3 py-2.5 whitespace-nowrap">Battery Sales</th>
+                <th className="text-right px-3 py-2.5 whitespace-nowrap">Tehzab</th>
+                <th className="text-right px-3 py-2.5 whitespace-nowrap">Charging</th>
+                <th className="text-right px-3 py-2.5 whitespace-nowrap">Terminal</th>
+                <th className="text-right px-3 py-2.5 whitespace-nowrap">Kharcha</th>
+                <th className="text-right px-3 py-2.5 whitespace-nowrap">Refunds</th>
+                <th className="text-right px-3 py-2.5 whitespace-nowrap">Khata Due</th>
+                <th className="text-right px-4 py-2.5 whitespace-nowrap">Net Profit</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {visibleDayRows.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="px-4 py-8 text-center text-slate-400">
+                    No activity recorded in this date range.
+                  </td>
+                </tr>
+              ) : (
+                visibleDayRows.map((row) => {
+                  const isSelected = row.date === timelineDate;
+                  return (
+                    <tr
+                      key={row.date}
+                      onClick={() => setTimelineDate(row.date)}
+                      className={`cursor-pointer transition-colors ${
+                        isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <td className="px-4 py-2.5 whitespace-nowrap font-medium text-slate-900">
+                        <span className="font-mono-num">{formatDateDisplay(row.date)}</span>
+                        {row.date === todayStr && (
+                          <span className="ml-1.5 text-[10px] font-bold text-blue-700">Today</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono-num tabular-nums text-slate-600">
+                        {row.billsCount}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono-num tabular-nums text-slate-800">
+                        {row.batteryRevenue > 0 ? formatCurrency(row.batteryRevenue, currency) : '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono-num tabular-nums text-slate-800">
+                        {row.tehzabIncome > 0 ? formatCurrency(row.tehzabIncome, currency) : '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono-num tabular-nums text-slate-800">
+                        {row.chargingIncome > 0 ? formatCurrency(row.chargingIncome, currency) : '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono-num tabular-nums text-slate-800">
+                        {row.terminalIncome > 0 ? formatCurrency(row.terminalIncome, currency) : '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono-num tabular-nums text-rose-700">
+                        {row.expenses > 0 ? `−${formatCurrency(row.expenses, currency)}` : '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono-num tabular-nums text-red-700">
+                        {row.refunds > 0 ? `−${formatCurrency(row.refunds, currency)}` : '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono-num tabular-nums text-amber-700">
+                        {row.khataDue > 0 ? formatCurrency(row.khataDue, currency) : '—'}
+                      </td>
+                      <td
+                        className={`px-4 py-2.5 text-right font-mono-num font-bold tabular-nums whitespace-nowrap ${
+                          row.netProfit < 0 ? 'text-red-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        {formatCurrency(row.netProfit, currency)}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+            {dayByDateData.rows.length > 0 && (
+              <tfoot>
+                <tr className="bg-slate-50 border-t border-slate-200 font-bold text-slate-900">
+                  <td className="px-4 py-2.5 whitespace-nowrap">Range Totals</td>
+                  <td className="px-3 py-2.5 text-right font-mono-num tabular-nums">
+                    {dayByDateData.totals.billsCount}
+                  </td>
+                  <td className="px-3 py-2.5 text-right font-mono-num tabular-nums">
+                    {formatCurrency(dayByDateData.totals.batteryRevenue, currency)}
+                  </td>
+                  <td className="px-3 py-2.5 text-right font-mono-num tabular-nums">
+                    {formatCurrency(dayByDateData.totals.tehzabIncome, currency)}
+                  </td>
+                  <td className="px-3 py-2.5 text-right font-mono-num tabular-nums">
+                    {formatCurrency(dayByDateData.totals.chargingIncome, currency)}
+                  </td>
+                  <td className="px-3 py-2.5 text-right font-mono-num tabular-nums">
+                    {formatCurrency(dayByDateData.totals.terminalIncome, currency)}
+                  </td>
+                  <td className="px-3 py-2.5 text-right font-mono-num tabular-nums text-rose-700">
+                    −{formatCurrency(dayByDateData.totals.expenses, currency)}
+                  </td>
+                  <td className="px-3 py-2.5 text-right font-mono-num tabular-nums text-red-700">
+                    −{formatCurrency(dayByDateData.totals.refunds, currency)}
+                  </td>
+                  <td className="px-3 py-2.5 text-right font-mono-num tabular-nums text-amber-700">
+                    {formatCurrency(dayByDateData.totals.khataDue, currency)}
+                  </td>
+                  <td
+                    className={`px-4 py-2.5 text-right font-mono-num tabular-nums whitespace-nowrap ${
+                      dayByDateData.totals.netProfit < 0 ? 'text-red-700' : 'text-emerald-700'
+                    }`}
+                  >
+                    {formatCurrency(dayByDateData.totals.netProfit, currency)}
+                  </td>
+                </tr>
+              </tfoot>
+            )}
+          </table>
+        </div>
+
+        {dayByDateData.rows.length > 31 && (
+          <div className="px-4 py-2.5 border-t border-slate-100 text-center">
+            <button
+              type="button"
+              onClick={() => setShowAllDayRows((prev) => !prev)}
+              className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+            >
+              {showAllDayRows
+                ? 'Show latest 31 days only'
+                : `Show all ${dayByDateData.rows.length} days`}
+            </button>
+          </div>
+        )}
+      </section>
+
+      {/* 7. Khata (Market Udhar) & Inventory Low-Stock Health */}
+      <section className="grid grid-cols-1 lg:grid-cols-2 gap-5" aria-label="Khata and stock health">
+        {/* Khata Summary Panel */}
+        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 font-display flex items-center gap-2">
+                <BookOpen className="w-4 h-4 text-amber-600 shrink-0" />
+                Khata · Market Udhar Summary
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                {khataHealth.pendingCustomersCount} pending{' '}
+                {khataHealth.pendingCustomersCount === 1 ? 'customer' : 'customers'} ·{' '}
+                {khataHealth.openBills} open · {khataHealth.clearedBills} cleared
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('khata')}
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              Open Khata
+              <ArrowUpRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 border-y border-slate-100 py-3">
+            <div>
+              <p className="text-[11px] text-slate-500">Total Pending Due</p>
+              <p className="text-lg font-extrabold font-mono-num text-amber-700 tabular-nums mt-0.5">
+                {formatCurrency(khataHealth.totalDue, currency)}
+              </p>
+            </div>
+            <div>
+              <p className="text-[11px] text-slate-500">Total Recovered</p>
+              <p className="text-lg font-extrabold font-mono-num text-emerald-700 tabular-nums mt-0.5">
+                {formatCurrency(khataHealth.totalRecovered, currency)}
+              </p>
+            </div>
+            <div className="col-span-2 sm:col-span-1">
+              <p className="text-[11px] text-slate-500">Recovered in Range</p>
+              <p className="text-lg font-extrabold font-mono-num text-slate-900 tabular-nums mt-0.5">
+                {formatCurrency(stats.khataRecoveredInRange, currency)}
+              </p>
+            </div>
+          </div>
+
+          {khataHealth.topPending.length === 0 ? (
+            <p className="text-xs text-slate-400 py-3 text-center">
+              Alhamdulillah — no pending customer udhar right now.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {khataHealth.topPending.map((c, idx) => (
+                <button
+                  key={`${c.name}-${c.mobile}-${idx}`}
+                  type="button"
+                  onClick={() => onNavigate('khata')}
+                  className="w-full py-2 flex items-center justify-between gap-3 text-left text-xs hover:bg-slate-50 rounded-md px-1 -mx-1 transition-colors cursor-pointer"
+                >
+                  <div className="min-w-0">
+                    <p className="font-semibold text-slate-900 truncate">{c.name}</p>
+                    <p className="text-[11px] text-slate-500 tabular-nums truncate">
+                      {c.mobile ? `${c.mobile} · ` : ''}
+                      {c.openCount} open {c.openCount === 1 ? 'bill' : 'bills'} · Last{' '}
+                      {formatDateDisplay(c.lastDate)}
+                    </p>
+                  </div>
+                  <span className="font-mono-num font-bold text-amber-700 tabular-nums shrink-0">
+                    {formatCurrency(c.due, currency)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Inventory & Low-Stock Health Panel */}
+        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 font-display flex items-center gap-2">
+                <Package className="w-4 h-4 text-slate-700 shrink-0" />
+                Inventory &amp; Low-Stock Health
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                {inventory.length} models · {stats.totalStockUnits} total units ·{' '}
+                {stats.lowStockItems} low stock
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('inventory')}
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              Manage Stock
+              <ArrowUpRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 border-y border-slate-100 py-3">
+            <div>
+              <p className="text-[11px] text-slate-500">Stock Cost Value</p>
+              <p className="text-lg font-extrabold font-mono-num text-slate-900 tabular-nums mt-0.5">
+                {formatCurrency(stats.inventoryCostValue, currency)}
+              </p>
+            </div>
+            <div>
+              <p className="text-[11px] text-slate-500">Retail Value</p>
+              <p className="text-lg font-extrabold font-mono-num text-blue-700 tabular-nums mt-0.5">
+                {formatCurrency(stats.inventoryRetailValue, currency)}
+              </p>
+            </div>
+            <div className="col-span-2 sm:col-span-1">
+              <p className="text-[11px] text-slate-500">Est. Stock Margin</p>
+              <p className="text-lg font-extrabold font-mono-num text-emerald-700 tabular-nums mt-0.5">
+                {formatCurrency(stats.inventoryRetailValue - stats.inventoryCostValue, currency)}
+              </p>
+            </div>
+          </div>
+
+          {lowStockList.length === 0 ? (
+            <p className="text-xs text-slate-400 py-3 text-center">
+              All inventory models are above their minimum stock alert levels.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {lowStockList.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onNavigate('inventory')}
+                  className="w-full py-2 flex items-center justify-between gap-3 text-left text-xs hover:bg-slate-50 rounded-md px-1 -mx-1 transition-colors cursor-pointer"
+                >
+                  <div className="min-w-0 flex items-center gap-2">
+                    <AlertTriangle
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        item.quantity <= 0 ? 'text-red-600' : 'text-amber-600'
+                      }`}
+                    />
+                    <div className="min-w-0">
+                      <p className="font-semibold text-slate-900 truncate">{item.batteryName}</p>
+                      <p className="text-[11px] text-slate-500 truncate">
+                        {[item.brand, item.capacityAh, item.voltage].filter(Boolean).join(' · ') ||
+                          'Stock item'}
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`font-mono-num font-bold tabular-nums shrink-0 ${
+                      item.quantity <= 0 ? 'text-red-700' : 'text-amber-700'
+                    }`}
+                  >
+                    {item.quantity} / {item.minStockAlert}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* 8. Shop Department & Operations Summary Boxes */}
       <section aria-label="Shop operations breakdown" className="space-y-3">
         <div className="flex items-center justify-between gap-2 px-0.5">
           <h2 className="text-sm font-bold text-slate-900 font-display">
@@ -1109,7 +2207,6 @@ export const DashboardPage = React.memo(function DashboardPage({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {/* Selling Details Box */}
           <button
             type="button"
             onClick={() => onNavigate('selling')}
@@ -1140,7 +2237,6 @@ export const DashboardPage = React.memo(function DashboardPage({
             </div>
           </button>
 
-          {/* Tehzab Details Box */}
           <button
             type="button"
             onClick={() => onNavigate('tehzab')}
@@ -1163,7 +2259,6 @@ export const DashboardPage = React.memo(function DashboardPage({
             </div>
           </button>
 
-          {/* Charging Details Box */}
           <button
             type="button"
             onClick={() => onNavigate('charging')}
@@ -1187,7 +2282,28 @@ export const DashboardPage = React.memo(function DashboardPage({
             </div>
           </button>
 
-          {/* Terminal Details Box */}
+          <button
+            type="button"
+            onClick={() => onNavigate('khata')}
+            className="group bg-white border border-slate-200 hover:border-amber-300 rounded-xl p-5 text-left transition-colors cursor-pointer flex flex-col justify-between gap-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-700 inline-flex items-center gap-2">
+                <BookOpen className="w-4 h-4 text-amber-600 shrink-0" />
+                Khata Ledger
+              </span>
+              <ArrowUpRight className="w-4 h-4 text-slate-400 group-hover:text-amber-600 transition-colors shrink-0" />
+            </div>
+            <div>
+              <p className="text-xl font-extrabold font-mono-num text-amber-700 tabular-nums">
+                {formatCurrency(khataHealth.totalDue, currency)}
+              </p>
+              <p className="text-xs text-slate-500 mt-1 tabular-nums">
+                {khataHealth.pendingCustomersCount} customers · {stats.khataCount} new in range
+              </p>
+            </div>
+          </button>
+
           <button
             type="button"
             onClick={() => onNavigate('terminal')}
@@ -1210,7 +2326,6 @@ export const DashboardPage = React.memo(function DashboardPage({
             </div>
           </button>
 
-          {/* Daily Kharcha Box */}
           <button
             type="button"
             onClick={() => onNavigate('expenses')}
@@ -1233,7 +2348,6 @@ export const DashboardPage = React.memo(function DashboardPage({
             </div>
           </button>
 
-          {/* Returns & Refunds Box */}
           <button
             type="button"
             onClick={() => onNavigate('returns')}
@@ -1256,32 +2370,6 @@ export const DashboardPage = React.memo(function DashboardPage({
             </div>
           </button>
 
-          {/* Shop Stock / Inventory Box */}
-          <button
-            type="button"
-            onClick={() => onNavigate('inventory')}
-            className="group bg-white border border-slate-200 hover:border-slate-300 rounded-xl p-5 text-left transition-colors cursor-pointer flex flex-col justify-between gap-3"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-bold text-slate-700 inline-flex items-center gap-2">
-                <Package className="w-4 h-4 text-slate-700 shrink-0" />
-                Shop Stock Value
-              </span>
-              <ArrowUpRight className="w-4 h-4 text-slate-400 group-hover:text-slate-800 transition-colors shrink-0" />
-            </div>
-            <div>
-              <p className="text-xl font-extrabold font-mono-num text-slate-900 tabular-nums">
-                {formatCurrency(stats.inventoryCostValue, currency)}
-              </p>
-              <p className="text-xs text-slate-500 mt-1 tabular-nums">
-                {stats.totalStockUnits} units · Retail{' '}
-                {formatCurrency(stats.inventoryRetailValue, currency)}
-                {stats.lowStockItems > 0 ? ` · ${stats.lowStockItems} low` : ''}
-              </p>
-            </div>
-          </button>
-
-          {/* History & Full Ledger Box */}
           <button
             type="button"
             onClick={() => onNavigate('history')}

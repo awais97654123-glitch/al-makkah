@@ -60,7 +60,7 @@ function createChargingBatteryDraft(): ChargingBatteryDraft {
     batteryName: '',
     voltage: '150',
     serialNumber: '',
-    amount: '300',
+    amount: '',
   };
 }
 
@@ -85,6 +85,7 @@ export const ChargingPage = React.memo(function ChargingPage({
     undoChargingBatteryHandover,
     updateChargingPayment,
     deleteChargingTicket,
+    createKhataEntry,
     setActiveReceipt,
     notify,
     logActivity,
@@ -127,6 +128,8 @@ export const ChargingPage = React.memo(function ChargingPage({
     createChargingBatteryDraft(),
   ]);
   const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>('pending');
+  const [paidNow, setPaidNow] = useState('');
+  const [addToKhata, setAddToKhata] = useState(false);
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -341,9 +344,17 @@ export const ChargingPage = React.memo(function ChargingPage({
       amount: Number(battery.amount),
     }));
 
+    const totalAmt = batteries.reduce((total, battery) => total + battery.amount, 0);
+    const paidNum = paidNow.trim()
+      ? Math.max(0, Math.min(totalAmt, Number(paidNow) || 0))
+      : paymentStatus === 'paid' && !addToKhata
+        ? totalAmt
+        : 0;
+    const remainingDue = Math.max(0, totalAmt - paidNum);
+
     setSubmitting(true);
     try {
-      await createChargingTicket({
+      const createdTicket = await createChargingTicket({
         dropDate,
         customerName: customerName.trim(),
         mobileNumber: mobileNumber.trim(),
@@ -351,13 +362,36 @@ export const ChargingPage = React.memo(function ChargingPage({
         voltage: batteries[0].voltage,
         serialNumber: batteries[0].serialNumber,
         batteries,
-        amount: batteries.reduce((total, battery) => total + battery.amount, 0),
-        paymentStatus,
+        amount: totalAmt,
+        paymentStatus: remainingDue <= 0 ? 'paid' : 'pending',
         notes: notes.trim(),
       });
+      if (remainingDue > 0 && (addToKhata || paidNow.trim() !== '')) {
+        await createKhataEntry({
+          billDate: dropDate,
+          customerName: customerName.trim(),
+          mobileNumber: mobileNumber.trim(),
+          sourceType: 'charging',
+          linkedDocId: createdTicket.id,
+          linkedReceiptNo: createdTicket.receiptNo,
+          itemSummary: batteries.map((b) => `${b.batteryName} (${b.voltage})`).join(', ').slice(0, 280),
+          totalAmount: totalAmt,
+          paidAmount: paidNum,
+          initialMethod: 'cash',
+          notes: notes.trim(),
+        });
+        notify(
+          'info',
+          `Remaining ${formatCurrency(remainingDue, currency)} saved to ${customerName.trim()}'s Khata.`
+        );
+      }
+      setDropDate(getTodayDateString());
       setCustomerName('');
       setMobileNumber('');
       setBatteryRows([createChargingBatteryDraft()]);
+      setPaymentStatus('pending');
+      setPaidNow('');
+      setAddToKhata(false);
       setNotes('');
     } finally {
       setSubmitting(false);
@@ -760,6 +794,7 @@ export const ChargingPage = React.memo(function ChargingPage({
                     step="any"
                     required
                     value={battery.amount}
+                    placeholder="300"
                     onChange={(event) =>
                       setBatteryRows((rows) =>
                         rows.map((row) =>
@@ -831,6 +866,59 @@ export const ChargingPage = React.memo(function ChargingPage({
                   Pay on Pickup
                 </button>
               </div>
+            </div>
+          </div>
+
+          {/* Optional Khata (Udhar) & Partial Payment */}
+          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={addToKhata}
+                  onChange={(e) => setAddToKhata(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 text-rose-700 focus:ring-rose-600"
+                />
+                <span>Send unpaid balance to Khata Ledger (Udhar)</span>
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  setPaymentStatus('pending');
+                  setPaidNow('0');
+                  setAddToKhata(true);
+                }}
+                className="text-[11px] font-semibold text-rose-700 hover:underline cursor-pointer"
+              >
+                Full Udhar
+              </button>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="number"
+                min="0"
+                max={totalChargingFee || undefined}
+                step="any"
+                value={paidNow}
+                onChange={(e) => {
+                  setPaidNow(e.target.value);
+                  const num = Number(e.target.value);
+                  if (e.target.value.trim() && Number.isFinite(num) && num < totalChargingFee) {
+                    setAddToKhata(true);
+                    setPaymentStatus('pending');
+                  } else if (totalChargingFee > 0 && num >= totalChargingFee) {
+                    setPaymentStatus('paid');
+                    setAddToKhata(false);
+                  }
+                }}
+                placeholder={`Paid now (${currency}) — optional`}
+                className="flex-1 h-9 px-3 text-xs font-mono-num font-semibold bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+              {addToKhata && totalChargingFee > 0 && (
+                <span className="text-xs font-mono-num font-bold text-rose-700 whitespace-nowrap">
+                  Due: {formatCurrency(Math.max(0, totalChargingFee - (Number(paidNow) || 0)), currency)}
+                </span>
+              )}
             </div>
           </div>
 

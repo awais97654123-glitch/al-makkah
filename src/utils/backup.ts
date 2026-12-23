@@ -5,6 +5,7 @@ import type {
   ChargingTicket,
   CombinedBill,
   InventoryItem,
+  KhataEntry,
   ShopBarcodeItem,
   ShopExpense,
   ShopProfile,
@@ -26,6 +27,7 @@ export interface ShopBackupCollections {
   barcodeItems?: ShopBarcodeItem[];
   combinedBills?: CombinedBill[];
   warrantyClaims?: WarrantyClaim[];
+  khataEntries?: KhataEntry[];
   activityLogs?: ShopActivityLog[];
 }
 
@@ -47,6 +49,7 @@ export interface ShopBackupFile {
     barcodeItems?: number;
     combinedBills?: number;
     warrantyClaims?: number;
+    khataEntries?: number;
     activityLogs?: number;
     total: number;
   };
@@ -72,6 +75,7 @@ export interface RestoreScopeSelection {
   returns: boolean;
   expenses: boolean;
   warrantyClaims: boolean;
+  khataEntries?: boolean;
   barcodeItems: boolean;
   shopProfile: boolean;
 }
@@ -86,6 +90,7 @@ export const ALL_RESTORE_SCOPE: RestoreScopeSelection = {
   returns: true,
   expenses: true,
   warrantyClaims: true,
+  khataEntries: true,
   barcodeItems: true,
   shopProfile: true,
 };
@@ -100,6 +105,7 @@ export const INVENTORY_ONLY_RESTORE_SCOPE: RestoreScopeSelection = {
   returns: false,
   expenses: false,
   warrantyClaims: false,
+  khataEntries: false,
   barcodeItems: false,
   shopProfile: false,
 };
@@ -114,6 +120,7 @@ export const HISTORY_ONLY_RESTORE_SCOPE: RestoreScopeSelection = {
   returns: true,
   expenses: true,
   warrantyClaims: true,
+  khataEntries: true,
   barcodeItems: false,
   shopProfile: false,
 };
@@ -157,6 +164,7 @@ export async function createVerifiedShopBackup(params: {
   barcodeItems?: ShopBarcodeItem[];
   combinedBills?: CombinedBill[];
   warrantyClaims?: WarrantyClaim[];
+  khataEntries?: KhataEntry[];
   activityLogs?: ShopActivityLog[];
 }): Promise<ShopBackupFile> {
   const collections: ShopBackupCollections = serializePlain({
@@ -170,6 +178,7 @@ export async function createVerifiedShopBackup(params: {
     barcodeItems: params.barcodeItems || [],
     combinedBills: params.combinedBills || [],
     warrantyClaims: params.warrantyClaims || [],
+    khataEntries: params.khataEntries || [],
     activityLogs: params.activityLogs || [],
   });
 
@@ -185,6 +194,7 @@ export async function createVerifiedShopBackup(params: {
   const barcodeCount = collections.barcodeItems?.length || 0;
   const combinedCount = collections.combinedBills?.length || 0;
   const warrantyCount = collections.warrantyClaims?.length || 0;
+  const khataCount = collections.khataEntries?.length || 0;
   const activityCount = collections.activityLogs?.length || 0;
   const total =
     collections.inventory.length +
@@ -197,6 +207,7 @@ export async function createVerifiedShopBackup(params: {
     barcodeCount +
     combinedCount +
     warrantyCount +
+    khataCount +
     activityCount;
 
   return {
@@ -217,6 +228,7 @@ export async function createVerifiedShopBackup(params: {
       barcodeItems: barcodeCount,
       combinedBills: combinedCount,
       warrantyClaims: warrantyCount,
+      khataEntries: khataCount,
       activityLogs: activityCount,
       total,
     },
@@ -250,6 +262,7 @@ export async function downloadShopBackupJson(params: {
   barcodeItems?: ShopBarcodeItem[];
   combinedBills?: CombinedBill[];
   warrantyClaims?: WarrantyClaim[];
+  khataEntries?: KhataEntry[];
   activityLogs?: ShopActivityLog[];
 }): Promise<ShopBackupFile> {
   const backup = await createVerifiedShopBackup(params);
@@ -279,7 +292,8 @@ export async function downloadCategoryBackupJson(params: {
     | 'expenses'
     | 'barcodeItems'
     | 'combinedBills'
-    | 'warrantyClaims';
+    | 'warrantyClaims'
+    | 'khataEntries';
   inventory?: InventoryItem[];
   sales?: BatterySale[];
   chargingTickets?: ChargingTicket[];
@@ -290,6 +304,7 @@ export async function downloadCategoryBackupJson(params: {
   barcodeItems?: ShopBarcodeItem[];
   combinedBills?: CombinedBill[];
   warrantyClaims?: WarrantyClaim[];
+  khataEntries?: KhataEntry[];
 }): Promise<ShopBackupFile> {
   const backup = await createVerifiedShopBackup({
     uid: params.uid,
@@ -304,6 +319,7 @@ export async function downloadCategoryBackupJson(params: {
     barcodeItems: params.category === 'barcodeItems' ? params.barcodeItems || [] : [],
     combinedBills: params.category === 'combinedBills' ? params.combinedBills || [] : [],
     warrantyClaims: params.category === 'warrantyClaims' ? params.warrantyClaims || [] : [],
+    khataEntries: params.category === 'khataEntries' ? params.khataEntries || [] : [],
   });
   const safeShop = (backup.shopName || 'al-makka-battery')
     .toLowerCase()
@@ -320,6 +336,7 @@ export async function downloadCategoryBackupJson(params: {
     barcodeItems: 'shop-barcodes',
     combinedBills: 'combined-bills',
     warrantyClaims: 'warranty-claims',
+    khataEntries: 'khata-ledger',
   };
   const dateTag = new Date().toISOString().slice(0, 10);
   triggerFileDownload(
@@ -341,6 +358,7 @@ export async function downloadHistoryBackupJson(params: {
   expenses: ShopExpense[];
   combinedBills: CombinedBill[];
   warrantyClaims: WarrantyClaim[];
+  khataEntries?: KhataEntry[];
 }): Promise<ShopBackupFile> {
   const backup = await createVerifiedShopBackup({
     uid: params.uid,
@@ -355,6 +373,7 @@ export async function downloadHistoryBackupJson(params: {
     barcodeItems: [],
     combinedBills: params.combinedBills,
     warrantyClaims: params.warrantyClaims,
+    khataEntries: params.khataEntries || [],
   });
   const safeShop = (backup.shopName || 'al-makkah-battery-solar')
     .toLowerCase()
@@ -473,6 +492,7 @@ function countSnapshotCollectionItems(snap: unknown): number {
     'terminalSales',
     'expenses',
     'warrantyClaims',
+    'khataEntries',
     'barcodeItems',
     'combinedBills',
   ];

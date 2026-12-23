@@ -12,6 +12,8 @@ interface PaymentSplitInputsProps {
   onChangeBank: (val: string) => void;
   onChangeCash: (val: string) => void;
   compact?: boolean;
+  khataEnabled?: boolean;
+  onFullKhata?: () => void;
 }
 
 /**
@@ -28,6 +30,8 @@ export const PaymentSplitInputs = React.memo(function PaymentSplitInputs({
   onChangeBank,
   onChangeCash,
   compact = false,
+  khataEnabled = false,
+  onFullKhata,
 }: PaymentSplitInputsProps) {
   const numScrap = Math.max(0, Number(paidScrap) || 0);
   const numBank = Math.max(0, Number(paidBank) || 0);
@@ -125,6 +129,20 @@ export const PaymentSplitInputs = React.memo(function PaymentSplitInputs({
             <Building2 className="w-3 h-3" />
             Full Bank
           </button>
+          {onFullKhata && (
+            <button
+              type="button"
+              onClick={onFullKhata}
+              disabled={totalAmount <= 0}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors cursor-pointer disabled:opacity-40 ${
+                khataEnabled && !hasAnyPayment
+                  ? 'bg-rose-700 text-white border-rose-700'
+                  : 'bg-white text-rose-700 border-rose-200 hover:bg-rose-50'
+              }`}
+            >
+              Full Udhar (Khata)
+            </button>
+          )}
         </div>
       </div>
 
@@ -208,10 +226,20 @@ export const PaymentSplitInputs = React.memo(function PaymentSplitInputs({
               Change Return: {formatCurrency(difference, currency)}
             </span>
           ) : (
-            <span className="font-mono-num font-bold text-amber-700">
+            <span className="font-mono-num font-bold text-rose-700">
               Remaining Amount: {formatCurrency(Math.abs(difference), currency)}
+              {khataEnabled ? ' → Will save to Khata' : ''}
             </span>
           )}
+        </div>
+      ) : khataEnabled && totalAmount > 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-rose-200/80 text-xs">
+          <span className="text-rose-700 font-semibold">
+            Full Udhar Mode — Rs. 0 paid now
+          </span>
+          <span className="font-mono-num font-bold text-rose-700">
+            Due to Khata: {formatCurrency(totalAmount, currency)}
+          </span>
         </div>
       ) : (
         <p className="text-[11px] text-slate-500 pt-1">
