@@ -24,6 +24,7 @@ import { resolveSaleFinancials } from '../utils/profit';
 import { isChargingTicketDelivered } from '../utils/charging';
 import { lazyWithRetry } from '../utils/lazyRetry';
 import { DashboardUniversalSearch } from '../components/DashboardUniversalSearch';
+import { FeatureUpdateDemo } from '../components/FeatureUpdateDemo';
 import type { OverallProfitChartDatum } from '../components/OverallProfitLineChart';
 
 const OverallProfitLineChart = lazyWithRetry(() =>
@@ -1312,6 +1313,7 @@ export const DashboardPage = React.memo(function DashboardPage({
 
   return (
     <div className="space-y-5">
+      <FeatureUpdateDemo uid={shopProfile?.ownerId} featureId="dashboard_live_summary_v2" />
       {/* 1. Universal Manual Bill Search + QR Scan Bar */}
       <DashboardUniversalSearch
         onNavigate={onNavigate}

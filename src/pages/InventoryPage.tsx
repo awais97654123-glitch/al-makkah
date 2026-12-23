@@ -21,6 +21,7 @@ import { useShop } from '../context/ShopContext';
 import type { InventoryItem } from '../types/pos';
 import { formatCurrency } from '../utils/validation';
 import { CategorySuggestInput, InventorySuggestInput } from '../components/InventorySuggestInput';
+import { FeatureUpdateDemo } from '../components/FeatureUpdateDemo';
 
 type InventoryEntryType = 'battery' | 'tehzab' | 'terminal' | 'other';
 
@@ -560,6 +561,7 @@ export const InventoryPage = React.memo(function InventoryPage() {
 
   return (
     <div className="space-y-6">
+      <FeatureUpdateDemo uid={shopProfile?.ownerId} featureId="inventory_fast_stock_v2" />
       {/* Inventory Valuation Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-5">

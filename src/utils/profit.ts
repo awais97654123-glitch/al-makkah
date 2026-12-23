@@ -1,7 +1,7 @@
 import type { BatterySale, InventoryItem } from '../types/pos';
 
 function normalizeKey(value: string): string {
-  return value.trim().toLowerCase().replace(/\s+/g, ' ');
+  return String(value || '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
 /**
@@ -32,7 +32,7 @@ export function findMatchingInventoryItem(
   const nameMatches = inventory.filter((item) => {
     const invName = normalizeKey(item.batteryName);
     if (invName === targetName) return true;
-    const brandPlusName = normalizeKey(`${item.brand} ${item.batteryName}`);
+    const brandPlusName = normalizeKey(`${item.brand || ''} ${item.batteryName || ''}`);
     return brandPlusName === targetName;
   });
 

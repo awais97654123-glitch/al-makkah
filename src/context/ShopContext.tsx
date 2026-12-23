@@ -182,6 +182,7 @@ interface WarmCacheSnapshot {
   barcodeItems?: ShopBarcodeItem[];
   combinedBills?: CombinedBill[];
   khataEntries?: KhataEntry[];
+  emailVerified?: boolean;
 }
 
 const PENDING_SIGNUP_STORAGE_KEY = 'al_makka_pending_signup';
@@ -361,6 +362,10 @@ function removeDismissedKhataBillId(uid: string, billId: string) {
   } catch {
     // Ignore storage quota errors silently
   }
+}
+
+function normalizeKhataCustomerKey(name: string, mobile: string): string {
+  return `${String(name || '').trim().toLowerCase().replace(/\s+/g, ' ')}|${String(mobile || '').replace(/\D/g, '')}`;
 }
 
 function parseTimestampMs(value: unknown): number {
@@ -1091,12 +1096,14 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     throw fatalError;
   }
 
+  // Trust verified warm cache while Firebase Auth restores IndexedDB session asynchronously,
+  // preventing the Login/Auth screen from flashing on every page refresh.
+  // Once authLoading finishes, if the user is signed out, AuthScreen is shown immediately.
   const isHydratedSession = Boolean(
     initialWarm &&
       authLoading &&
       shopProfile?.ownerId === initialWarm.uid &&
-      auth.currentUser?.uid === initialWarm.uid &&
-      auth.currentUser.emailVerified
+      initialWarm.emailVerified !== false
   );
 
   const captureFirestoreError = useCallback(
@@ -1328,6 +1335,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           barcodeItems: barcodeItems.slice(0, WARM_CACHE_MAX_ITEMS),
           combinedBills: combinedBills.slice(0, WARM_CACHE_MAX_ITEMS),
           khataEntries: khataEntries.slice(0, WARM_CACHE_MAX_ITEMS),
+          emailVerified: true,
         };
         saveRollingRecoverySnapshot(uid, snap);
         const snapCount = countSnapshotRecords(snap);
@@ -4954,25 +4962,28 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     });
 
     const path = `shops/${uid}/khata/${target.id}`;
-    updateDoc(doc(db, `shops/${uid}/khata`, target.id), {
-      paidAmount: nextPaid,
-      remainingAmount: nextRemaining,
-      status: nextStatus,
-      payments: nextPayments,
-      clearedDate: nextClearedDate,
-      updatedAt: serverTimestamp(),
-    }).catch((error) => {
-      if (isPermissionDeniedError(error)) {
-        return;
-      }
-      setKhataEntries((prev) => {
-        const next = prev.map((k) => (k.id === target.id ? target : k));
-        writeLocalKhataEntries(uid, next);
-        return next;
+    if (!khataCloudDeniedRef.current) {
+      updateDoc(doc(db, `shops/${uid}/khata`, target.id), {
+        paidAmount: nextPaid,
+        remainingAmount: nextRemaining,
+        status: nextStatus,
+        payments: nextPayments,
+        clearedDate: nextClearedDate,
+        updatedAt: serverTimestamp(),
+      }).catch((error) => {
+        if (isPermissionDeniedError(error)) {
+          khataCloudDeniedRef.current = true;
+          return;
+        }
+        setKhataEntries((prev) => {
+          const next = prev.map((k) => (k.id === target.id ? target : k));
+          writeLocalKhataEntries(uid, next);
+          return next;
+        });
+        captureFirestoreError(error, OperationType.UPDATE, path);
+        notify('error', 'Failed to update Khata payment in cloud.');
       });
-      captureFirestoreError(error, OperationType.UPDATE, path);
-      notify('error', 'Failed to update Khata payment in cloud.');
-    });
+    }
 
     void logActivity({
       category: 'khata',
@@ -5016,7 +5027,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const payDate = ensureValidDate(input.date || getTodayDateString());
     const openBills = khataEntries
       .filter((k) => {
-        const key = `${k.customerName.trim().toLowerCase()}|${k.mobileNumber.replace(/\D/g, '')}`;
+        const key = normalizeKhataCustomerKey(k.customerName, k.mobileNumber);
         return key === input.customerKey && k.remainingAmount > 0;
       })
       .sort((a, b) => a.billDate.localeCompare(b.billDate));
@@ -5080,15 +5091,18 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       return next;
     });
 
-    batch.commit().catch((error) => {
-      if (isPermissionDeniedError(error)) {
-        return;
-      }
-      setKhataEntries(previousSnapshot);
-      writeLocalKhataEntries(uid, previousSnapshot);
-      captureFirestoreError(error, OperationType.WRITE, `shops/${uid}/khata`);
-      notify('error', 'Failed to settle Khata bills in cloud.');
-    });
+    if (!khataCloudDeniedRef.current) {
+      batch.commit().catch((error) => {
+        if (isPermissionDeniedError(error)) {
+          khataCloudDeniedRef.current = true;
+          return;
+        }
+        setKhataEntries(previousSnapshot);
+        writeLocalKhataEntries(uid, previousSnapshot);
+        captureFirestoreError(error, OperationType.WRITE, `shops/${uid}/khata`);
+        notify('error', 'Failed to settle Khata bills in cloud.');
+      });
+    }
 
     const sampleName = openBills[0].customerName;
     void logActivity({
@@ -5157,30 +5171,33 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       return next;
     });
 
-    updateDoc(doc(db, `shops/${uid}/khata`, khataId), {
-      billDate: nextBillDate,
-      customerName: nextCustomer,
-      mobileNumber: nextMobile,
-      itemSummary: nextSummary,
-      notes: nextNotes,
-      totalAmount: nextTotal,
-      paidAmount: nextPaid,
-      remainingAmount: nextRemaining,
-      status: nextStatus,
-      clearedDate: nextClearedDate,
-      updatedAt: serverTimestamp(),
-    }).catch((error) => {
-      if (isPermissionDeniedError(error)) {
-        return;
-      }
-      setKhataEntries((prev) => {
-        const next = prev.map((k) => (k.id === khataId ? target : k));
-        writeLocalKhataEntries(uid, next);
-        return next;
+    if (!khataCloudDeniedRef.current) {
+      updateDoc(doc(db, `shops/${uid}/khata`, khataId), {
+        billDate: nextBillDate,
+        customerName: nextCustomer,
+        mobileNumber: nextMobile,
+        itemSummary: nextSummary,
+        notes: nextNotes,
+        totalAmount: nextTotal,
+        paidAmount: nextPaid,
+        remainingAmount: nextRemaining,
+        status: nextStatus,
+        clearedDate: nextClearedDate,
+        updatedAt: serverTimestamp(),
+      }).catch((error) => {
+        if (isPermissionDeniedError(error)) {
+          khataCloudDeniedRef.current = true;
+          return;
+        }
+        setKhataEntries((prev) => {
+          const next = prev.map((k) => (k.id === khataId ? target : k));
+          writeLocalKhataEntries(uid, next);
+          return next;
+        });
+        captureFirestoreError(error, OperationType.UPDATE, `shops/${uid}/khata/${khataId}`);
+        notify('error', 'Failed to update Khata entry.');
       });
-      captureFirestoreError(error, OperationType.UPDATE, `shops/${uid}/khata/${khataId}`);
-      notify('error', 'Failed to update Khata entry.');
-    });
+    }
 
     void logActivity({
       category: 'khata',
@@ -5206,18 +5223,21 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       return next;
     });
 
-    deleteDoc(doc(db, `shops/${uid}/khata`, khataId)).catch((error) => {
-      if (isPermissionDeniedError(error)) {
-        return;
-      }
-      setKhataEntries((prev) => {
-        const next = [target, ...prev];
-        writeLocalKhataEntries(uid, next);
-        return next;
+    if (!khataCloudDeniedRef.current) {
+      deleteDoc(doc(db, `shops/${uid}/khata`, khataId)).catch((error) => {
+        if (isPermissionDeniedError(error)) {
+          khataCloudDeniedRef.current = true;
+          return;
+        }
+        setKhataEntries((prev) => {
+          const next = [target, ...prev];
+          writeLocalKhataEntries(uid, next);
+          return next;
+        });
+        captureFirestoreError(error, OperationType.DELETE, `shops/${uid}/khata/${khataId}`);
+        notify('error', 'Failed to delete Khata entry.');
       });
-      captureFirestoreError(error, OperationType.DELETE, `shops/${uid}/khata/${khataId}`);
-      notify('error', 'Failed to delete Khata entry.');
-    });
+    }
 
     void logActivity({
       category: 'khata',

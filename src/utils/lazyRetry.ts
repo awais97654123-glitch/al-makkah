@@ -1,7 +1,8 @@
 import { lazy, type ComponentType } from 'react';
 
 const CHUNK_RELOAD_TS_KEY = 'al_makka_chunk_reload_ts';
-const CHUNK_RELOAD_COOLDOWN_MS = 10_000;
+const CHUNK_RELOAD_ONCE_KEY = 'al_makka_chunk_reloaded_once';
+const CHUNK_RELOAD_COOLDOWN_MS = 300_000;
 
 async function clearStaleCachesAndReload(): Promise<void> {
   try {
@@ -23,11 +24,15 @@ async function clearStaleCachesAndReload(): Promise<void> {
 export function recoverFromChunkLoadError(event?: Event): boolean {
   const now = Date.now();
   try {
+    if (sessionStorage.getItem(CHUNK_RELOAD_ONCE_KEY) === '1') {
+      return false;
+    }
     const lastAttempt = Number(sessionStorage.getItem(CHUNK_RELOAD_TS_KEY) || '0');
     if (Number.isFinite(lastAttempt) && now - lastAttempt < CHUNK_RELOAD_COOLDOWN_MS) {
       return false;
     }
     sessionStorage.setItem(CHUNK_RELOAD_TS_KEY, String(now));
+    sessionStorage.setItem(CHUNK_RELOAD_ONCE_KEY, '1');
   } catch {
     return false;
   }

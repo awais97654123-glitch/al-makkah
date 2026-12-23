@@ -59,6 +59,7 @@ import {
 import { DEFAULT_SHOP_FULL_NAME, resolveReceiptShopName } from '../utils/qrBill';
 import { ShopBarcodeManager } from '../components/ShopBarcodeManager';
 import { ShopBrandLogo } from '../components/ShopBrandLogo';
+import { resetAllFeatureDemos } from '../components/FeatureUpdateDemo';
 
 type SettingsTab = 'barcodes' | 'profile' | 'backup' | 'restore' | 'security';
 
@@ -76,6 +77,7 @@ export const SettingsPage = React.memo(function SettingsPage() {
     barcodeItems,
     combinedBills,
     warrantyClaims,
+    khataEntries,
     updateShopProfile,
     restoreShopBackup,
     clearLocalCacheAndResync,
@@ -433,6 +435,7 @@ export const SettingsPage = React.memo(function SettingsPage() {
       expenses,
       combinedBills,
       warrantyClaims,
+      khataEntries,
     });
     notify(
       'success',
@@ -2476,6 +2479,20 @@ export const SettingsPage = React.memo(function SettingsPage() {
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
                     Clear Cache &amp; Resync
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resetAllFeatureDemos();
+                      notify(
+                        'success',
+                        'Feature update demos re-enabled. Open Khata, Inventory, or Dashboard to preview.'
+                      );
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer"
+                  >
+                    Replay Update Demos
                   </button>
                 </div>
 

@@ -159,7 +159,14 @@ function PageFallback() {
 }
 
 function AppShell() {
-  const { user, isHydratedSession, shopProfile, activeReceipt, enqueueBarcodeScan } = useShop();
+  const {
+    user,
+    isHydratedSession,
+    authLoading,
+    shopProfile,
+    activeReceipt,
+    enqueueBarcodeScan,
+  } = useShop();
   const [activePage, setActivePage] = useState<NavPage>(getInitialPage);
   const [isPending, startTransition] = useTransition();
   const [universalScannerOpen, setUniversalScannerOpen] = useState(false);
@@ -304,6 +311,20 @@ function AppShell() {
   }, [canEnterWorkspace]);
 
   if (!canEnterWorkspace) {
+    if (authLoading) {
+      return (
+        <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-6">
+          <div className="text-center space-y-2">
+            <p className="text-lg font-extrabold tracking-tight text-slate-900 font-display">
+              Al Makka Battery
+            </p>
+            <p className="text-xs font-medium text-slate-500">
+              Restoring your shop session...
+            </p>
+          </div>
+        </div>
+      );
+    }
     return <AuthScreen />;
   }
 

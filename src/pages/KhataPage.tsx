@@ -31,6 +31,7 @@ import {
   getTodayDateString,
   exportRowsToCsv,
 } from '../utils/validation';
+import { FeatureUpdateDemo } from '../components/FeatureUpdateDemo';
 
 interface KhataPageProps {
   onNavigate?: (page: NavPage) => void;
@@ -64,7 +65,7 @@ const METHOD_LABELS: Record<KhataPaymentMethod, string> = {
 };
 
 function makeCustomerKey(entry: Pick<KhataEntry, 'customerName' | 'mobileNumber'>): string {
-  return `${entry.customerName.trim().toLowerCase()}|${(entry.mobileNumber || '').replace(/\D/g, '')}`;
+  return `${String(entry.customerName || '').trim().toLowerCase().replace(/\s+/g, ' ')}|${String(entry.mobileNumber || '').replace(/\D/g, '')}`;
 }
 
 export function KhataPage({ onNavigate }: KhataPageProps) {
@@ -405,6 +406,7 @@ export function KhataPage({ onNavigate }: KhataPageProps) {
 
   return (
     <div className="space-y-5">
+      <FeatureUpdateDemo uid={shopProfile?.ownerId} featureId="khata_ledger_v2" />
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>

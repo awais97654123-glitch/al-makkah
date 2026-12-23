@@ -117,15 +117,7 @@ export function installGlobalErrorCapture(getUid: () => string | null): void {
       msg.includes('INTERNAL ASSERTION FAILED') &&
       (msg.includes('ca9') || msg.includes('b815'))
     ) {
-      try {
-        const lastTs = Number(window.sessionStorage.getItem('al_makka_fs_assertion_reload_ts') || '0');
-        if (!lastTs || Date.now() - lastTs >= 60_000) {
-          window.sessionStorage.setItem('al_makka_fs_assertion_reload_ts', String(Date.now()));
-          window.setTimeout(() => window.location.reload(), 150);
-        }
-      } catch {
-        // Ignore sessionStorage errors
-      }
+      console.warn('Firestore internal assertion logged (auto-reload suppressed):', msg);
     }
     logIncident(
       {
@@ -165,7 +157,7 @@ export function runDataIntegrityAudit(params: {
     ...chargingTickets,
     ...returns,
     ...tehzabSales,
-  ].filter((rec) => rec.ownerId !== uid);
+  ].filter((rec) => Boolean(rec.ownerId && rec.ownerId !== uid));
 
   checks.push({
     id: 'tenant-isolation',

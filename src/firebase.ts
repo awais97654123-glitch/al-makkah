@@ -1,5 +1,5 @@
 import { getApp, getApps, initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { browserLocalPersistence, getAuth, GoogleAuthProvider, setPersistence } from 'firebase/auth';
 import {
   clearIndexedDbPersistence,
   disableNetwork,
@@ -100,27 +100,23 @@ export function isFirestoreInternalAssertionError(error: unknown): boolean {
 }
 
 /**
- * Once Firestore hits internal assertion ID ca9/b815, its AsyncQueue stays permanently poisoned
- * until the page reloads. Perform at most one silent reload per 60 seconds to self-heal.
+ * Avoid jarring automatic mid-session reloads ("fazol refresh") while a shopkeeper is billing.
+ * Record the incident timestamp and let the UI offer a calm manual refresh prompt instead.
  */
 export function recoverFromFirestoreAssertion(): boolean {
   if (typeof window === 'undefined') return false;
   try {
-    const now = Date.now();
-    const lastTs = Number(window.sessionStorage.getItem(ASSERTION_RELOAD_KEY) || '0');
-    if (lastTs > 0 && now - lastTs < 60_000) {
-      return false;
-    }
-    window.sessionStorage.setItem(ASSERTION_RELOAD_KEY, String(now));
-    window.setTimeout(() => {
-      window.location.reload();
-    }, 150);
-    return true;
+    window.sessionStorage.setItem(ASSERTION_RELOAD_KEY, String(Date.now()));
   } catch {
-    return false;
+    // Ignore sessionStorage errors
   }
+  return false;
 }
 export const auth = getAuth(app);
+// Explicitly keep login session persisted in browser localStorage/IndexedDB until explicit logout
+void setPersistence(auth, browserLocalPersistence).catch(() => {
+  // Ignore persistence configuration errors in restricted private browsing modes
+});
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
