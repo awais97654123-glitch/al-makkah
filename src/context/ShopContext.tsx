@@ -41,10 +41,12 @@ import {
   getSecondaryFirestoreDb,
   googleProvider,
   handleFirestoreError,
+  isFirestoreInternalAssertionError,
   OperationType,
   PRIMARY_FIRESTORE_DATABASE_ID,
   purgeFirestoreLocalCache,
   reconnectFirestoreNetwork,
+  recoverFromFirestoreAssertion,
 } from '../firebase';
 import type {
   ShopProfile,
@@ -1064,6 +1066,24 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         },
         auth.currentUser?.uid ?? null
       );
+
+      if (isFirestoreInternalAssertionError(error)) {
+        const reloading = recoverFromFirestoreAssertion();
+        console.warn('Firestore internal assertion detected; triggering clean recovery.', rawMsg);
+        setFirestoreSyncStatus('syncing');
+        if (!reloading) {
+          const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          setToasts((prev) => [
+            ...prev.slice(-2),
+            {
+              id,
+              type: 'info',
+              message: 'Database connection refresh zaroori hai — please page ko ek dafa reload karein.',
+            },
+          ]);
+        }
+        return;
+      }
 
       if (isTransientOffline) {
         console.warn(`Firestore offline/retry (${operationType} ${path ?? ''}): ${rawMsg}`);

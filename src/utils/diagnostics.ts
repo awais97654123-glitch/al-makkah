@@ -113,6 +113,20 @@ export function installGlobalErrorCapture(getUid: () => string | null): void {
     ) {
       return;
     }
+    if (
+      msg.includes('INTERNAL ASSERTION FAILED') &&
+      (msg.includes('ca9') || msg.includes('b815'))
+    ) {
+      try {
+        const lastTs = Number(window.sessionStorage.getItem('al_makka_fs_assertion_reload_ts') || '0');
+        if (!lastTs || Date.now() - lastTs >= 60_000) {
+          window.sessionStorage.setItem('al_makka_fs_assertion_reload_ts', String(Date.now()));
+          window.setTimeout(() => window.location.reload(), 150);
+        }
+      } catch {
+        // Ignore sessionStorage errors
+      }
+    }
     logIncident(
       {
         severity: 'error',

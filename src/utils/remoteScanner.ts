@@ -12,7 +12,13 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { auth, db, PRIMARY_FIRESTORE_DATABASE_ID } from '../firebase';
+import {
+  auth,
+  db,
+  isFirestoreInternalAssertionError,
+  PRIMARY_FIRESTORE_DATABASE_ID,
+  recoverFromFirestoreAssertion,
+} from '../firebase';
 
 export interface RemotePairParams {
   sessionId: string;
@@ -112,6 +118,14 @@ function getFirebaseErrorCode(err: unknown): string {
 function formatRemoteSessionError(err: unknown): Error {
   const code = getFirebaseErrorCode(err);
   const raw = err instanceof Error ? err.message : String(err || '');
+  if (isFirestoreInternalAssertionError(err)) {
+    const reloading = recoverFromFirestoreAssertion();
+    return new Error(
+      reloading
+        ? 'Cloud connection reset ho raha hai — page refresh ke baad QR dubara open karein.'
+        : 'Cloud connection refresh required. Page ko ek dafa reload karein, phir QR code banayein.'
+    );
+  }
   if (/database.*not found/i.test(raw)) {
     return new Error(
       `Firebase Firestore database "${PRIMARY_FIRESTORE_DATABASE_ID}" is not initialized or unreachable. Verify Firestore setup in Firebase Console, then tap Retry QR.`
@@ -603,10 +617,13 @@ export function subscribeToRemoteScans(
           callbacks.onScan(data.scanCode, deviceLabel);
         }
 
-        // Clean up processed event in the background to keep the session fast & clean
-        void deleteDoc(change.doc.ref).catch(() => {
-          // Non-fatal cleanup error
-        });
+        // Defer cleanup outside the active onSnapshot callback to avoid Firestore
+        // watch-stream targetId assertion races (ID: ca9 / b815).
+        window.setTimeout(() => {
+          void deleteDoc(change.doc.ref).catch(() => {
+            // Non-fatal cleanup error
+          });
+        }, 250);
       });
     },
     (error) => {

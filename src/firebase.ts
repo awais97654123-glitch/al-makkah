@@ -30,40 +30,48 @@ export const LEGACY_FIRESTORE_DATABASE_ID =
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
-function createFirestoreClientForDatabase(databaseId?: string): Firestore {
+function createFirestoreClientForDatabase(
+  databaseId?: string,
+  preferPersistentCache = false
+): Firestore {
   const normalizedId = databaseId && databaseId !== '(default)' ? databaseId : undefined;
 
-  // Use native XHR transport (useFetchStreams: false) + auto long-polling + persistent multi-tab cache.
-  // Disabling Fetch streams prevents @firebase/webchannel-wrapper from throwing unhandled
-  // "AbortError: signal is aborted without reason" when closing or recycling channels.
-  try {
-    const persistentSettings = {
-      experimentalAutoDetectLongPolling: true,
-      useFetchStreams: false,
-      localCache: persistentLocalCache({
-        tabManager: persistentMultipleTabManager(),
-      }),
-    } as FirestoreSettings;
-    return normalizedId
-      ? initializeFirestore(app, persistentSettings, normalizedId)
-      : initializeFirestore(app, persistentSettings);
-  } catch {
+  // For the primary live POS client, prefer memoryLocalCache() to prevent the known
+  // Firebase JS SDK 13.x persistentMultipleTabManager WatchChangeAggregator assertion
+  // bug (ID: ca9 / ID: b815, targetId drift). Instant startup & offline continuity are
+  // handled by our dedicated warm cache, rolling recovery snapshots, and local Khata store.
+  if (preferPersistentCache) {
     try {
-      const memorySettings = {
+      const persistentSettings = {
         experimentalAutoDetectLongPolling: true,
         useFetchStreams: false,
-        localCache: memoryLocalCache(),
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
       } as FirestoreSettings;
       return normalizedId
-        ? initializeFirestore(app, memorySettings, normalizedId)
-        : initializeFirestore(app, memorySettings);
+        ? initializeFirestore(app, persistentSettings, normalizedId)
+        : initializeFirestore(app, persistentSettings);
     } catch {
-      return normalizedId ? getFirestore(app, normalizedId) : getFirestore(app);
+      // Fall through to memory cache
     }
+  }
+
+  try {
+    const memorySettings = {
+      experimentalAutoDetectLongPolling: true,
+      useFetchStreams: false,
+      localCache: memoryLocalCache(),
+    } as FirestoreSettings;
+    return normalizedId
+      ? initializeFirestore(app, memorySettings, normalizedId)
+      : initializeFirestore(app, memorySettings);
+  } catch {
+    return normalizedId ? getFirestore(app, normalizedId) : getFirestore(app);
   }
 }
 
-export const db = createFirestoreClientForDatabase(PRIMARY_FIRESTORE_DATABASE_ID);
+export const db = createFirestoreClientForDatabase(PRIMARY_FIRESTORE_DATABASE_ID, false);
 
 let secondaryDbInstance: Firestore | null = null;
 export function getSecondaryFirestoreDb(): Firestore | null {
@@ -72,15 +80,47 @@ export function getSecondaryFirestoreDb(): Firestore | null {
   }
   if (!secondaryDbInstance) {
     try {
-      secondaryDbInstance = createFirestoreClientForDatabase(LEGACY_FIRESTORE_DATABASE_ID);
-      // Legacy DB (e.g. `(default)`) may not exist on cloud server; force cache-only offline mode
-      // so SDK reads persisted IndexedDB records & pending mutations immediately without server rejection.
+      // Keep persistent cache strictly on the offline legacy reader so older IndexedDB records
+      // from (default) can still be merged safely without risking live Watch stream assertions.
+      secondaryDbInstance = createFirestoreClientForDatabase(LEGACY_FIRESTORE_DATABASE_ID, true);
       void disableNetwork(secondaryDbInstance).catch(() => {});
     } catch {
       return null;
     }
   }
   return secondaryDbInstance;
+}
+
+const ASSERTION_RELOAD_KEY = 'al_makka_fs_assertion_reload_ts';
+
+export function isFirestoreInternalAssertionError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error || '');
+  return (
+    msg.includes('INTERNAL ASSERTION FAILED') ||
+    (msg.includes('Unexpected state') && (msg.includes('ca9') || msg.includes('b815')))
+  );
+}
+
+/**
+ * Once Firestore hits internal assertion ID ca9/b815, its AsyncQueue stays permanently poisoned
+ * until the page reloads. Perform at most one silent reload per 60 seconds to self-heal.
+ */
+export function recoverFromFirestoreAssertion(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const now = Date.now();
+    const lastTs = Number(window.sessionStorage.getItem(ASSERTION_RELOAD_KEY) || '0');
+    if (lastTs > 0 && now - lastTs < 60_000) {
+      return false;
+    }
+    window.sessionStorage.setItem(ASSERTION_RELOAD_KEY, String(now));
+    window.setTimeout(() => {
+      window.location.reload();
+    }, 150);
+    return true;
+  } catch {
+    return false;
+  }
 }
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
@@ -106,8 +146,8 @@ export async function flushPendingFirestoreWrites(timeoutMs = 5000): Promise<voi
 }
 
 export async function purgeFirestoreLocalCache(): Promise<void> {
-  await terminate(db);
-  await clearIndexedDbPersistence(db);
+  await terminate(db).catch(() => {});
+  await clearIndexedDbPersistence(db).catch(() => {});
 }
 
 export enum OperationType {
@@ -191,4 +231,9 @@ async function testConnection() {
   }
 }
 
-void testConnection();
+// Defer connectivity probe slightly so initial auth & onSnapshot targets do not contend
+if (typeof window !== 'undefined') {
+  window.setTimeout(() => {
+    void testConnection();
+  }, 2500);
+}
