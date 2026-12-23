@@ -82,10 +82,10 @@ const ENTRY_TYPE_CARDS: {
 ];
 
 function detectEntryType(item: InventoryItem): InventoryEntryType {
-  const nameLower = item.batteryName.toLowerCase();
-  const brandLower = item.brand.toLowerCase();
-  const specLower = item.capacityAh.trim().toLowerCase();
-  const voltageClean = item.voltage.trim();
+  const nameLower = String(item.batteryName || '').toLowerCase();
+  const brandLower = String(item.brand || '').toLowerCase();
+  const specLower = String(item.capacityAh || '').trim().toLowerCase();
+  const voltageClean = String(item.voltage || '').trim();
 
   if (
     /^\d+(\.\d+)?\s*(l|ltr|liter|liters|ml)$/.test(specLower) ||
@@ -115,11 +115,11 @@ function detectEntryType(item: InventoryItem): InventoryEntryType {
 
 function formatItemSpec(capacityAh: string, voltage: string): string {
   const parts: string[] = [];
-  const cleanSpec = capacityAh.trim();
+  const cleanSpec = String(capacityAh || '').trim();
   if (cleanSpec && cleanSpec !== '-') {
     parts.push(/^\d+(\.\d+)?$/.test(cleanSpec) ? `${cleanSpec} Ah` : cleanSpec);
   }
-  const cleanVoltage = voltage.trim();
+  const cleanVoltage = String(voltage || '').trim();
   if (cleanVoltage && cleanVoltage !== '-') {
     parts.push(cleanVoltage);
   }
@@ -205,7 +205,7 @@ export const InventoryPage = React.memo(function InventoryPage() {
   const deferredSearch = useDeferredValue(searchQuery);
   const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'out'>('all');
   const [viewMode, setViewMode] = useState<'stock' | 'comparison'>('stock');
-  const [marginTypeFilter, setMarginTypeFilter] = useState<MarginTypeFilter>('battery');
+  const [marginTypeFilter, setMarginTypeFilter] = useState<MarginTypeFilter>('all');
   const [marginSort, setMarginSort] = useState<MarginSortKey>('margin_desc');
   const [simItemId, setSimItemId] = useState<string>('');
   const [simCost, setSimCost] = useState<string>('');
@@ -344,6 +344,11 @@ export const InventoryPage = React.memo(function InventoryPage() {
         await updateInventoryItem(editingItem.id, payload);
       } else {
         await addInventoryItem(payload);
+        // Ensure newly added product is immediately visible at the top of Stock List
+        setSearchQuery('');
+        setStockFilter('all');
+        setCategoryFilter('');
+        setViewMode('stock');
       }
       closeEntryPanel();
     } finally {
@@ -368,7 +373,7 @@ export const InventoryPage = React.memo(function InventoryPage() {
   const savedCategories = useMemo(() => {
     const seen = new Map<string, string>();
     for (const item of inventory) {
-      const clean = item.brand.trim();
+      const clean = String(item.brand || '').trim();
       if (!clean) continue;
       const key = clean.toLowerCase();
       if (!seen.has(key)) seen.set(key, clean);
@@ -383,19 +388,34 @@ export const InventoryPage = React.memo(function InventoryPage() {
       : '';
   }, [categoryFilter, savedCategories]);
 
+  const hasActiveStockFilters =
+    Boolean(searchQuery.trim()) || stockFilter !== 'all' || Boolean(activeCategoryFilter);
+
+  const clearAllStockFilters = () => {
+    setSearchQuery('');
+    setStockFilter('all');
+    setCategoryFilter('');
+  };
+
   const filteredItems = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
     const catNeedle = activeCategoryFilter.toLowerCase();
     return inventory.filter((item) => {
-      if (stockFilter === 'low' && item.quantity > item.minStockAlert) return false;
-      if (stockFilter === 'out' && item.quantity > 0) return false;
-      if (catNeedle && item.brand.trim().toLowerCase() !== catNeedle) return false;
+      const qty = Number(item.quantity) || 0;
+      const minAlert = Number(item.minStockAlert) || 0;
+      const name = String(item.batteryName || '');
+      const itemBrand = String(item.brand || '');
+      const cap = String(item.capacityAh || '');
+      const volt = String(item.voltage || '');
+      if (stockFilter === 'low' && qty > minAlert) return false;
+      if (stockFilter === 'out' && qty > 0) return false;
+      if (catNeedle && itemBrand.trim().toLowerCase() !== catNeedle) return false;
       if (!q) return true;
       return (
-        item.batteryName.toLowerCase().includes(q) ||
-        item.brand.toLowerCase().includes(q) ||
-        (item.capacityAh !== '-' && item.capacityAh.toLowerCase().includes(q)) ||
-        (item.voltage !== '-' && item.voltage.toLowerCase().includes(q))
+        name.toLowerCase().includes(q) ||
+        itemBrand.toLowerCase().includes(q) ||
+        (cap !== '-' && cap.toLowerCase().includes(q)) ||
+        (volt !== '-' && volt.toLowerCase().includes(q))
       );
     });
   }, [inventory, deferredSearch, stockFilter, activeCategoryFilter]);
@@ -442,17 +462,21 @@ export const InventoryPage = React.memo(function InventoryPage() {
         return { item, entryType, metrics, stockProfit };
       })
       .filter(({ item, entryType, metrics }) => {
-        if (catNeedle && item.brand.trim().toLowerCase() !== catNeedle) return false;
+        const name = String(item.batteryName || '');
+        const itemBrand = String(item.brand || '');
+        const cap = String(item.capacityAh || '');
+        const volt = String(item.voltage || '');
+        if (catNeedle && itemBrand.trim().toLowerCase() !== catNeedle) return false;
         if (marginTypeFilter === 'battery' && entryType !== 'battery') return false;
         if (marginTypeFilter === 'tehzab' && entryType !== 'tehzab') return false;
         if (marginTypeFilter === 'terminal' && entryType !== 'terminal') return false;
         if (marginTypeFilter === 'low_margin' && metrics.marginPct >= 15) return false;
         if (!q) return true;
         return (
-          item.batteryName.toLowerCase().includes(q) ||
-          item.brand.toLowerCase().includes(q) ||
-          (item.capacityAh !== '-' && item.capacityAh.toLowerCase().includes(q)) ||
-          (item.voltage !== '-' && item.voltage.toLowerCase().includes(q))
+          name.toLowerCase().includes(q) ||
+          itemBrand.toLowerCase().includes(q) ||
+          (cap !== '-' && cap.toLowerCase().includes(q)) ||
+          (volt !== '-' && volt.toLowerCase().includes(q))
         );
       });
 
@@ -1501,12 +1525,26 @@ export const InventoryPage = React.memo(function InventoryPage() {
               <div className="relative flex-1 min-w-[200px] max-w-sm">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
-                  type="text"
+                  type="search"
+                  name="inventory-search-filter"
+                  autoComplete="off"
+                  spellCheck={false}
+                  aria-label="Search inventory"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search item name, brand, Ah, or liter..."
-                  className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:outline-none focus:border-blue-600"
+                  className="w-full pl-9 pr-8 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:outline-none focus:border-blue-600"
                 />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Clear search"
+                    className="p-1 text-slate-400 hover:text-slate-700 absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
 
               {viewMode === 'stock' && (
@@ -1595,7 +1633,7 @@ export const InventoryPage = React.memo(function InventoryPage() {
                   ? 'Choose Battery, Tehzab, Terminal, or Other Item to add your first stock record.'
                   : 'Try clearing your search filter.'}
               </p>
-              {inventory.length === 0 && (
+              {inventory.length === 0 ? (
                 <button
                   type="button"
                   onClick={openTypeChooser}
@@ -1604,6 +1642,17 @@ export const InventoryPage = React.memo(function InventoryPage() {
                   <Plus className="w-3.5 h-3.5" />
                   Add First Shop Item
                 </button>
+              ) : (
+                hasActiveStockFilters && (
+                  <button
+                    type="button"
+                    onClick={clearAllStockFilters}
+                    className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Show All Items ({inventory.length})
+                  </button>
+                )
               )}
             </div>
           ) : (
@@ -1624,7 +1673,10 @@ export const InventoryPage = React.memo(function InventoryPage() {
                   {filteredItems.map((item) => {
                     const m = computeUnitMargin(item.purchasePrice, item.sellingPrice);
                     const isLow = item.quantity <= item.minStockAlert;
-                    const metaParts = [item.brand.trim(), item.warrantyDefault.trim()].filter(Boolean);
+                    const metaParts = [
+                      String(item.brand || '').trim(),
+                      String(item.warrantyDefault || '').trim(),
+                    ].filter(Boolean);
                     return (
                       <tr key={item.id} className="hover:bg-slate-50/70 transition-colors">
                         <td className="py-3.5 px-5">
@@ -2048,6 +2100,19 @@ export const InventoryPage = React.memo(function InventoryPage() {
                 <p className="text-xs text-slate-500 mt-1">
                   Switch to All Shop Items or add new battery stock to compare purchase cost vs. selling price.
                 </p>
+                {inventory.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMarginTypeFilter('all');
+                      clearAllStockFilters();
+                    }}
+                    className="mt-3 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Show All Items ({inventory.length})
+                  </button>
+                )}
               </div>
             ) : (
               <div className="border border-slate-200 rounded-xl overflow-hidden">

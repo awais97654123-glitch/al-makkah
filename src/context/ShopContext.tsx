@@ -363,20 +363,76 @@ function removeDismissedKhataBillId(uid: string, billId: string) {
   }
 }
 
-function sortByCreatedAtDesc<T extends { createdAt?: Timestamp }>(items: T[]): T[] {
+function parseTimestampMs(value: unknown): number {
+  if (!value) return 0;
+  if (typeof (value as Timestamp).toMillis === 'function') {
+    const ms = (value as Timestamp).toMillis();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (typeof value === 'object') {
+    const raw = value as { seconds?: number; nanoseconds?: number };
+    if (typeof raw.seconds === 'number' && Number.isFinite(raw.seconds)) {
+      return raw.seconds * 1000 + Math.floor((Number(raw.nanoseconds) || 0) / 1e6);
+    }
+  }
+  if (typeof value === 'string') {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  return 0;
+}
+
+function parseDocIdTimestampMs(id?: string): number {
+  if (!id || typeof id !== 'string') return 0;
+  const parts = id.split('_');
+  if (parts.length < 2) return 0;
+  const rawTs = parts[1];
+  if (!/^[a-z0-9]{6,12}$/i.test(rawTs)) return 0;
+  const ms = parseInt(rawTs, 36);
+  // Sanity-check between 2020-01-01 and 2100-01-01 so arbitrary IDs never masquerade as timestamps
+  if (!Number.isFinite(ms) || ms < 1577836800000 || ms > 4102444800000) return 0;
+  return ms;
+}
+
+function normalizeInventoryDoc(id: string, raw: Record<string, unknown>): InventoryItem {
+  const num = (v: unknown, fallback = 0) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  };
+  const str = (v: unknown, fallback = '') => (typeof v === 'string' ? v : v == null ? fallback : String(v));
+  return {
+    id,
+    ownerId: str(raw.ownerId),
+    batteryName: str(raw.batteryName, 'Shop Item').trim() || 'Shop Item',
+    brand: str(raw.brand),
+    capacityAh: str(raw.capacityAh, '-').trim() || '-',
+    voltage: str(raw.voltage, '-').trim() || '-',
+    purchasePrice: Math.max(0, num(raw.purchasePrice, 0)),
+    sellingPrice: Math.max(0, num(raw.sellingPrice, 0)),
+    quantity: Math.max(0, Math.round(num(raw.quantity, 0))),
+    minStockAlert: Math.max(0, Math.round(num(raw.minStockAlert, 0))),
+    warrantyDefault: str(raw.warrantyDefault),
+    notes: str(raw.notes),
+    createdAt: (raw.createdAt as Timestamp | undefined) ?? undefined,
+    updatedAt: (raw.updatedAt as Timestamp | undefined) ?? undefined,
+  };
+}
+
+function sortByCreatedAtDesc<T extends { id?: string; createdAt?: Timestamp; updatedAt?: Timestamp }>(
+  items: T[]
+): T[] {
   return [...items].sort((a, b) => {
     const aMs =
-      typeof a.createdAt?.toMillis === 'function'
-        ? a.createdAt.toMillis()
-        : (a.createdAt as unknown as { seconds?: number })?.seconds
-        ? ((a.createdAt as unknown as { seconds: number }).seconds * 1000)
-        : 0;
+      parseTimestampMs(a.createdAt) ||
+      parseTimestampMs(a.updatedAt) ||
+      parseDocIdTimestampMs(a.id);
     const bMs =
-      typeof b.createdAt?.toMillis === 'function'
-        ? b.createdAt.toMillis()
-        : (b.createdAt as unknown as { seconds?: number })?.seconds
-        ? ((b.createdAt as unknown as { seconds: number }).seconds * 1000)
-        : 0;
+      parseTimestampMs(b.createdAt) ||
+      parseTimestampMs(b.updatedAt) ||
+      parseDocIdTimestampMs(b.id);
     return bMs - aMs;
   });
 }
@@ -815,6 +871,7 @@ const ToastContext = createContext<{
 const ActivityLogsContext = createContext<ShopActivityLog[]>([]);
 
 const WARM_CACHE_MAX_ITEMS = 120;
+const WARM_CACHE_MAX_INVENTORY = 1000;
 
 export function ShopProvider({ children }: { children: React.ReactNode }) {
   const initialWarm = useMemo(() => readWarmCache(), []);
@@ -839,8 +896,12 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const [shopProfile, setShopProfile] = useState<ShopProfile | null>(
     initialWarm?.shopProfile ?? null
   );
-  const [inventory, setInventory] = useState<InventoryItem[]>(
-    initialWarm?.inventory ?? []
+  const [inventory, setInventory] = useState<InventoryItem[]>(() =>
+    sortByCreatedAtDesc(
+      (initialWarm?.inventory ?? []).map((item) =>
+        normalizeInventoryDoc(item.id, item as unknown as Record<string, unknown>)
+      )
+    )
   );
   const [sales, setSales] = useState<BatterySale[]>(initialWarm?.sales ?? []);
   const [chargingTickets, setChargingTickets] = useState<ChargingTicket[]>(
@@ -878,6 +939,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const khataEntriesRef = React.useRef<KhataEntry[]>(khataEntries);
   khataEntriesRef.current = khataEntries;
   const khataRulesWarnedRef = React.useRef(false);
+  const khataCloudDeniedRef = React.useRef(false);
   const khataLocalUploadedRef = React.useRef<Set<string>>(new Set());
   const [pendingScannedBarcodes, setPendingScannedBarcodes] = useState<ShopBarcodeItem[]>([]);
   const pendingScannedRef = React.useRef<ShopBarcodeItem[]>([]);
@@ -932,6 +994,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     syncMetadataRef.current.clear();
     syncErrorsRef.current.clear();
     khataRulesWarnedRef.current = false;
+    khataCloudDeniedRef.current = false;
     khataLocalUploadedRef.current.clear();
     if (!preserveWarmCaches) {
       writeWarmCache(null);
@@ -1254,7 +1317,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         const snap: WarmCacheSnapshot = {
           uid,
           shopProfile,
-          inventory: inventory.slice(0, WARM_CACHE_MAX_ITEMS),
+          inventory: inventory.slice(0, WARM_CACHE_MAX_INVENTORY),
           sales: sales.slice(0, WARM_CACHE_MAX_ITEMS),
           chargingTickets: chargingTickets.slice(0, WARM_CACHE_MAX_ITEMS),
           returns: returns.slice(0, WARM_CACHE_MAX_ITEMS),
@@ -1340,7 +1403,13 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           clearAccountScopedState(prevUid === null);
           if (warm) {
             setShopProfile(warm.shopProfile);
-            setInventory(warm.inventory);
+            setInventory(
+              sortByCreatedAtDesc(
+                (warm.inventory ?? []).map((item) =>
+                  normalizeInventoryDoc(item.id, item as unknown as Record<string, unknown>)
+                )
+              )
+            );
             setSales(warm.sales);
             setChargingTickets(warm.chargingTickets);
             setReturns(warm.returns);
@@ -1586,10 +1655,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       { includeMetadataChanges: true },
       (snapshot) => {
         reportSyncSnapshot('inventory', snapshot.metadata, generation);
-        const items = snapshot.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<InventoryItem, 'id'>),
-        }));
+        const items = snapshot.docs.map((d) =>
+          normalizeInventoryDoc(d.id, d.data() as Record<string, unknown>)
+        );
         setInventory(sortByCreatedAtDesc(items));
       },
       (error) => {
@@ -1769,6 +1837,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       query(collection(db, khataPath), where('ownerId', '==', uid)),
       { includeMetadataChanges: true },
       (snapshot) => {
+        khataCloudDeniedRef.current = false;
         reportSyncSnapshot('khata', snapshot.metadata, generation);
         const cloudItems = snapshot.docs.map((d) => ({
           id: d.id,
@@ -1815,6 +1884,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       },
       (error) => {
         if (isPermissionDeniedError(error)) {
+          khataCloudDeniedRef.current = true;
           // Keep the entire POS app running cleanly even if firestore.rules for /khata
           // haven't been published yet in Firebase Console. Fall back to local Khata storage.
           console.warn(
@@ -2209,7 +2279,17 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       createdAt: Timestamp.now(),
       updatedAt: Timestamp.now(),
     };
-    setInventory((prev) => [optimistic, ...prev.filter((i) => i.id !== id)]);
+    setInventory((prev) => {
+      const next = sortByCreatedAtDesc([optimistic, ...prev.filter((i) => i.id !== id)]);
+      const existingWarm = readWarmCacheForUid(activeUser.uid);
+      if (existingWarm) {
+        writeWarmCache({
+          ...existingWarm,
+          inventory: next.slice(0, WARM_CACHE_MAX_INVENTORY),
+        });
+      }
+      return next;
+    });
     notify('success', `Added ${payload.batteryName} to inventory.`);
     const specLabel = cleanCapacity !== '-' ? ` (${cleanCapacity})` : '';
     void logActivity({
@@ -4789,26 +4869,29 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     });
 
     const path = `shops/${uid}/khata/${khataId}`;
-    setDoc(doc(db, `shops/${uid}/khata`, khataId), payload).catch((error) => {
-      if (isPermissionDeniedError(error)) {
-        // Keep entry safely saved on this device until firestore.rules are published.
-        if (!khataRulesWarnedRef.current) {
-          khataRulesWarnedRef.current = true;
-          notify(
-            'info',
-            'Khata entry is device par save ho gayi hai. All-PC cloud sync ke liye Firebase Console mein updated firestore.rules publish karein.'
-          );
+    if (!khataCloudDeniedRef.current) {
+      setDoc(doc(db, `shops/${uid}/khata`, khataId), payload).catch((error) => {
+        if (isPermissionDeniedError(error)) {
+          khataCloudDeniedRef.current = true;
+          // Keep entry safely saved on this device until firestore.rules are published.
+          if (!khataRulesWarnedRef.current) {
+            khataRulesWarnedRef.current = true;
+            notify(
+              'info',
+              'Khata entry is device par save ho gayi hai. All-PC cloud sync ke liye Firebase Console mein updated firestore.rules publish karein.'
+            );
+          }
+          return;
         }
-        return;
-      }
-      setKhataEntries((prev) => {
-        const next = prev.filter((k) => k.id !== khataId);
-        writeLocalKhataEntries(uid, next);
-        return next;
+        setKhataEntries((prev) => {
+          const next = prev.filter((k) => k.id !== khataId);
+          writeLocalKhataEntries(uid, next);
+          return next;
+        });
+        captureFirestoreError(error, OperationType.CREATE, path);
+        notify('error', 'Failed to save Khata entry to cloud. Please check connection.');
       });
-      captureFirestoreError(error, OperationType.CREATE, path);
-      notify('error', 'Failed to save Khata entry to cloud. Please check connection.');
-    });
+    }
 
     void logActivity({
       category: 'khata',
@@ -5333,10 +5416,14 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         return next;
       });
 
-      for (const w of toWriteCloud) {
-        setDoc(doc(db, `shops/${uid}/khata`, w.id), w.payload).catch(() => {
-          // Safely kept in local Khata storage until firestore.rules are published
-        });
+      if (!khataCloudDeniedRef.current) {
+        for (const w of toWriteCloud) {
+          setDoc(doc(db, `shops/${uid}/khata`, w.id), w.payload).catch((err) => {
+            if (isPermissionDeniedError(err)) {
+              khataCloudDeniedRef.current = true;
+            }
+          });
+        }
       }
 
       if (!options?.silent) {
@@ -6136,7 +6223,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       mergeInFlightRef.current = true;
       setMergeInProgress(true);
       try {
-        await reconnectFirestoreNetwork().catch(() => {});
+        if (options?.manual) {
+          await reconnectFirestoreNetwork().catch(() => {});
+        }
         await flushPendingFirestoreWrites(5000).catch(() => {});
 
         const localSources: MergeableCollectionsSnapshot[] = [];
@@ -6213,12 +6302,23 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
-    // Merge on every verified profile load. The merge is add-only and de-duplicated,
-    // so newly cached or late-arriving legacy records are never lost behind a permanent
-    // device-local flag. The flag remains as merge-status metadata for the recovery cache.
+    // Run once per browser session after initial listeners settle to prevent
+    // WatchChangeAggregator target contention on cold start.
+    const sessionMergeKey = `al_makka_auto_merge_session_v1_${user.uid}`;
+    try {
+      if (window.sessionStorage.getItem(sessionMergeKey)) return;
+    } catch {
+      // Ignore sessionStorage errors
+    }
+
     const timer = window.setTimeout(() => {
+      try {
+        window.sessionStorage.setItem(sessionMergeKey, '1');
+      } catch {
+        // Ignore sessionStorage errors
+      }
       void syncAndMergeAllData({ manual: false });
-    }, 600);
+    }, 4000);
     return () => window.clearTimeout(timer);
   }, [user, shopProfile?.ownerId, syncAndMergeAllData]);
 

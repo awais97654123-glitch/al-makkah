@@ -526,6 +526,9 @@ export async function checkRemoteScannerSessionStatus(
     }
     return 'active';
   } catch (err) {
+    if (isFirestoreInternalAssertionError(err)) {
+      return 'offline';
+    }
     const msg = err instanceof Error ? err.message.toLowerCase() : '';
     if (msg.includes('permission') || msg.includes('denied')) {
       return 'closed';

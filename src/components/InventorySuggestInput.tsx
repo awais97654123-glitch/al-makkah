@@ -63,12 +63,16 @@ export const InventorySuggestInput = React.memo(function InventorySuggestInput({
     const q = deferredValue.trim().toLowerCase();
     if (!q) return inventory.slice(0, 8);
     return inventory
-      .filter(
-        (item) =>
-          item.batteryName.toLowerCase().includes(q) ||
-          item.brand.toLowerCase().includes(q) ||
-          (item.capacityAh !== '-' && item.capacityAh.toLowerCase().includes(q))
-      )
+      .filter((item) => {
+        const name = String(item.batteryName || '').toLowerCase();
+        const itemBrand = String(item.brand || '').toLowerCase();
+        const cap = String(item.capacityAh || '');
+        return (
+          name.includes(q) ||
+          itemBrand.includes(q) ||
+          (cap !== '-' && cap.toLowerCase().includes(q))
+        );
+      })
       .slice(0, 8);
   }, [inventory, deferredValue]);
 
@@ -101,13 +105,15 @@ export const InventorySuggestInput = React.memo(function InventorySuggestInput({
 
   const formatItemMeta = (item: InventoryItem) => {
     const parts: string[] = [];
-    if (item.brand.trim()) parts.push(item.brand.trim());
-    const cleanSpec = item.capacityAh.trim();
+    const brandText = String(item.brand || '').trim();
+    if (brandText) parts.push(brandText);
+    const cleanSpec = String(item.capacityAh || '').trim();
     if (cleanSpec && cleanSpec !== '-') {
       parts.push(/^\d+(\.\d+)?$/.test(cleanSpec) ? `${cleanSpec} Ah` : cleanSpec);
     }
-    if (showStock) parts.push(`Stock: ${item.quantity}`);
-    if (item.warrantyDefault.trim()) parts.push(item.warrantyDefault.trim());
+    if (showStock) parts.push(`Stock: ${Number(item.quantity) || 0}`);
+    const warrantyText = String(item.warrantyDefault || '').trim();
+    if (warrantyText) parts.push(warrantyText);
     return parts.join(' · ');
   };
 

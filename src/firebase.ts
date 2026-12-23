@@ -44,7 +44,6 @@ function createFirestoreClientForDatabase(
     try {
       const persistentSettings = {
         experimentalAutoDetectLongPolling: true,
-        useFetchStreams: false,
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
@@ -60,7 +59,6 @@ function createFirestoreClientForDatabase(
   try {
     const memorySettings = {
       experimentalAutoDetectLongPolling: true,
-      useFetchStreams: false,
       localCache: memoryLocalCache(),
     } as FirestoreSettings;
     return normalizedId
@@ -202,38 +200,8 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function testConnection() {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return;
-  }
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      // Retry once after brief warm-up delay in case long-polling handshake is still initializing
-      await new Promise((resolve) => setTimeout(resolve, 1800));
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        return;
-      }
-      try {
-        await getDocFromServer(doc(db, 'test', 'connection'));
-      } catch (retryError) {
-        if (
-          retryError instanceof Error &&
-          retryError.message.includes('the client is offline')
-        ) {
-          console.warn(
-            'Firestore server unreachable right now; continuing with local cache until connection recovers.'
-          );
-        }
-      }
-    }
-  }
-}
-
-// Defer connectivity probe slightly so initial auth & onSnapshot targets do not contend
-if (typeof window !== 'undefined') {
-  window.setTimeout(() => {
-    void testConnection();
-  }, 2500);
-}
+// Connectivity is monitored directly via ShopContext's authenticated shops/{uid} listener.
+// Avoiding an unauthenticated/denied getDocFromServer('test/connection') probe prevents
+// cold-start WatchChangeAggregator target contention in Firestore 13.x.
+void doc;
+void getDocFromServer;
