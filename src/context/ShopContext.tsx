@@ -319,6 +319,48 @@ function writeLocalKhataEntries(uid: string, entries: KhataEntry[]) {
   }
 }
 
+const KHATA_DISMISSED_PREFIX = 'al_makka_khata_dismissed_v1_';
+
+function readDismissedKhataBillIds(uid: string): Set<string> {
+  try {
+    const raw = localStorage.getItem(`${KHATA_DISMISSED_PREFIX}${uid.replace(/[^a-zA-Z0-9_-]/g, '')}`);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function addDismissedKhataBillId(uid: string, billId: string) {
+  if (!billId) return;
+  try {
+    const set = readDismissedKhataBillIds(uid);
+    set.add(billId);
+    const trimmed = Array.from(set).slice(-500);
+    localStorage.setItem(
+      `${KHATA_DISMISSED_PREFIX}${uid.replace(/[^a-zA-Z0-9_-]/g, '')}`,
+      JSON.stringify(trimmed)
+    );
+  } catch {
+    // Ignore storage quota errors silently
+  }
+}
+
+function removeDismissedKhataBillId(uid: string, billId: string) {
+  if (!billId) return;
+  try {
+    const set = readDismissedKhataBillIds(uid);
+    if (!set.delete(billId)) return;
+    localStorage.setItem(
+      `${KHATA_DISMISSED_PREFIX}${uid.replace(/[^a-zA-Z0-9_-]/g, '')}`,
+      JSON.stringify(Array.from(set))
+    );
+  } catch {
+    // Ignore storage quota errors silently
+  }
+}
+
 function sortByCreatedAtDesc<T extends { createdAt?: Timestamp }>(items: T[]): T[] {
   return [...items].sort((a, b) => {
     const aMs =
@@ -605,9 +647,13 @@ interface ShopContextValue {
       mobileNumber?: string;
       itemSummary?: string;
       notes?: string;
+      totalAmount?: number;
+      paidAmount?: number;
+      billDate?: string;
     }
   ) => Promise<void>;
   deleteKhataEntry: (khataId: string) => Promise<void>;
+  syncUnpaidBillsToKhata: (options?: { silent?: boolean }) => Promise<number>;
   // Terminal Sales
   createTerminalSale: (input: {
     terminalName: string;
@@ -883,6 +929,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     pendingScannedRef.current = [];
     syncMetadataRef.current.clear();
     syncErrorsRef.current.clear();
+    khataRulesWarnedRef.current = false;
+    khataLocalUploadedRef.current.clear();
     if (!preserveWarmCaches) {
       writeWarmCache(null);
     }
@@ -1282,7 +1330,16 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
             setWarrantyClaims(warm.warrantyClaims ?? []);
             setBarcodeItems(warm.barcodeItems ?? []);
             setCombinedBills(warm.combinedBills ?? []);
-            setKhataEntries(warm.khataEntries ?? []);
+            const localKhata = readLocalKhataEntries(nextUid);
+            const mergedKhataMap = new Map<string, KhataEntry>();
+            for (const k of warm.khataEntries ?? []) mergedKhataMap.set(k.id, k);
+            for (const k of localKhata) mergedKhataMap.set(k.id, k);
+            setKhataEntries(sortByCreatedAtDesc(Array.from(mergedKhataMap.values())));
+          } else {
+            const localKhata = readLocalKhataEntries(nextUid);
+            if (localKhata.length > 0) {
+              setKhataEntries(sortByCreatedAtDesc(localKhata));
+            }
           }
         } else {
           preMergeLocalSnapRef.current = { uid: '', snap: null };
@@ -4622,7 +4679,30 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const createKhataEntry: ShopContextValue['createKhataEntry'] = async (input) => {
     const activeUser = await resolveActiveUser();
     const uid = activeUser.uid;
-    const khataId = generateDocId('kht');
+    const linkedDocId = sanitizeId(input.linkedDocId || '');
+    const linkedReceiptNo = sanitizeText(input.linkedReceiptNo || '', FIELD_LIMITS.receiptNo);
+    const deterministicId = linkedDocId
+      ? sanitizeId(`kht_${input.sourceType}_${linkedDocId}`).slice(0, 120)
+      : '';
+    const khataId = deterministicId || generateDocId('kht');
+    if (linkedDocId) {
+      removeDismissedKhataBillId(uid, linkedDocId);
+    }
+
+    // Prevent duplicate entries for the same linked bill if one already exists
+    if (linkedDocId || linkedReceiptNo) {
+      const existingMatch = khataEntriesRef.current.find(
+        (k) =>
+          (linkedDocId && k.linkedDocId === linkedDocId) ||
+          (linkedReceiptNo &&
+            k.linkedReceiptNo === linkedReceiptNo &&
+            k.sourceType === input.sourceType)
+      );
+      if (existingMatch) {
+        return existingMatch;
+      }
+    }
+
     const billDate = ensureValidDate(input.billDate || getTodayDateString());
     const customerName =
       sanitizeText(input.customerName || 'Walk-in Customer', FIELD_LIMITS.customerName) ||
@@ -4638,8 +4718,6 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const itemSummary =
       sanitizeText(input.itemSummary || 'Credit Bill', FIELD_LIMITS.notes) || 'Credit Bill';
     const notes = sanitizeText(input.notes || '', FIELD_LIMITS.notes);
-    const linkedDocId = sanitizeId(input.linkedDocId || '');
-    const linkedReceiptNo = sanitizeText(input.linkedReceiptNo || '', FIELD_LIMITS.receiptNo);
     const clearedDate = status === 'cleared' ? billDate : '';
 
     const payments: KhataPaymentRecord[] =
@@ -4929,7 +5007,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const updateKhataEntry: ShopContextValue['updateKhataEntry'] = async (khataId, input) => {
     const activeUser = await resolveActiveUser();
     const uid = activeUser.uid;
-    const target = khataEntries.find((k) => k.id === khataId);
+    const target = khataEntriesRef.current.find((k) => k.id === khataId);
     if (!target) return;
     const nextCustomer =
       sanitizeText(input.customerName ?? target.customerName, FIELD_LIMITS.customerName) ||
@@ -4939,11 +5017,37 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       sanitizeText(input.itemSummary ?? target.itemSummary, FIELD_LIMITS.notes) ||
       target.itemSummary;
     const nextNotes = sanitizeText(input.notes ?? target.notes, FIELD_LIMITS.notes);
+    const nextBillDate = ensureValidDate(input.billDate ?? target.billDate);
+    const nextTotal =
+      input.totalAmount !== undefined
+        ? clampNumber(Math.round((Number(input.totalAmount) || 0) * 100) / 100, 0, 100000000)
+        : target.totalAmount;
+    const nextPaid =
+      input.paidAmount !== undefined
+        ? clampNumber(Math.round((Number(input.paidAmount) || 0) * 100) / 100, 0, nextTotal)
+        : Math.min(target.paidAmount, nextTotal);
+    const nextRemaining = Math.max(0, Math.round((nextTotal - nextPaid) * 100) / 100);
+    const nextStatus: KhataStatus =
+      nextRemaining <= 0 ? 'cleared' : nextPaid > 0 ? 'partial' : 'pending';
+    const nextClearedDate = nextStatus === 'cleared' ? target.clearedDate || nextBillDate : '';
 
     setKhataEntries((prev) => {
       const next = prev.map((k) =>
         k.id === khataId
-          ? { ...k, customerName: nextCustomer, mobileNumber: nextMobile, itemSummary: nextSummary, notes: nextNotes, updatedAt: Timestamp.now() }
+          ? {
+              ...k,
+              billDate: nextBillDate,
+              customerName: nextCustomer,
+              mobileNumber: nextMobile,
+              itemSummary: nextSummary,
+              notes: nextNotes,
+              totalAmount: nextTotal,
+              paidAmount: nextPaid,
+              remainingAmount: nextRemaining,
+              status: nextStatus,
+              clearedDate: nextClearedDate,
+              updatedAt: Timestamp.now(),
+            }
           : k
       );
       writeLocalKhataEntries(uid, next);
@@ -4951,10 +5055,16 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     });
 
     updateDoc(doc(db, `shops/${uid}/khata`, khataId), {
+      billDate: nextBillDate,
       customerName: nextCustomer,
       mobileNumber: nextMobile,
       itemSummary: nextSummary,
       notes: nextNotes,
+      totalAmount: nextTotal,
+      paidAmount: nextPaid,
+      remainingAmount: nextRemaining,
+      status: nextStatus,
+      clearedDate: nextClearedDate,
       updatedAt: serverTimestamp(),
     }).catch((error) => {
       if (isPermissionDeniedError(error)) {
@@ -4982,8 +5092,11 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const deleteKhataEntry: ShopContextValue['deleteKhataEntry'] = async (khataId) => {
     const activeUser = await resolveActiveUser();
     const uid = activeUser.uid;
-    const target = khataEntries.find((k) => k.id === khataId);
+    const target = khataEntriesRef.current.find((k) => k.id === khataId);
     if (!target) return;
+    if (target.linkedDocId) {
+      addDismissedKhataBillId(uid, target.linkedDocId);
+    }
     setKhataEntries((prev) => {
       const next = prev.filter((k) => k.id !== khataId);
       writeLocalKhataEntries(uid, next);
@@ -5012,6 +5125,217 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     });
     notify('info', 'Khata entry deleted.');
   };
+
+  // Automatically detect every bill across Battery, Tehzab, and Charging where a
+  // partial payment leaves a remaining amount, and ensure it has a Khata entry.
+  const syncUnpaidBillsToKhata = useCallback(
+    async (options?: { silent?: boolean }): Promise<number> => {
+      const activeUser = auth.currentUser;
+      if (!activeUser || !activeUser.emailVerified) return 0;
+      const uid = activeUser.uid;
+      const currentKhata = khataEntriesRef.current;
+      const dismissed = readDismissedKhataBillIds(uid);
+
+      const hasExisting = (docId: string, receiptNo: string, source: KhataSourceType) => {
+        const detId = sanitizeId(`kht_${source}_${docId}`).slice(0, 120);
+        return currentKhata.some(
+          (k) =>
+            k.id === detId ||
+            (docId && k.linkedDocId === docId) ||
+            (receiptNo && k.linkedReceiptNo === receiptNo && k.sourceType === source)
+        );
+      };
+
+      const toCreate: KhataEntry[] = [];
+      const toWriteCloud: { id: string; payload: Record<string, unknown> }[] = [];
+
+      const queueBill = (params: {
+        sourceType: KhataSourceType;
+        docId: string;
+        receiptNo: string;
+        billDate: string;
+        customerName: string;
+        mobileNumber: string;
+        itemSummary: string;
+        totalAmount: number;
+        paidCash: number;
+        paidBank: number;
+        paidScrap: number;
+        notes: string;
+      }) => {
+        const totalPaid =
+          Math.max(0, params.paidCash) +
+          Math.max(0, params.paidBank) +
+          Math.max(0, params.paidScrap);
+        const remaining = Math.round((params.totalAmount - totalPaid) * 100) / 100;
+        if (params.totalAmount <= 0 || totalPaid <= 0 || remaining <= 0) return;
+        if (!options?.silent) {
+          // Manual sync re-imports any previously dismissed unpaid bill cleanly
+        } else if (dismissed.has(params.docId)) {
+          return;
+        }
+        if (hasExisting(params.docId, params.receiptNo, params.sourceType)) return;
+
+        const khataId = sanitizeId(`kht_${params.sourceType}_${params.docId}`).slice(0, 120);
+        if (toCreate.some((e) => e.id === khataId)) return;
+
+        const billDate = ensureValidDate(params.billDate || getTodayDateString());
+        const customerName =
+          sanitizeText(params.customerName || 'Walk-in Customer', FIELD_LIMITS.customerName) ||
+          'Walk-in Customer';
+        const mobileNumber = sanitizeText(params.mobileNumber || '', FIELD_LIMITS.mobileNumber);
+        const itemSummary =
+          sanitizeText(params.itemSummary || 'Credit Bill', FIELD_LIMITS.notes) || 'Credit Bill';
+        const notes = sanitizeText(params.notes || '', FIELD_LIMITS.notes);
+        const initialMethod: KhataPaymentMethod =
+          params.paidCash >= params.paidBank && params.paidCash >= params.paidScrap
+            ? 'cash'
+            : params.paidBank >= params.paidScrap
+              ? 'bank'
+              : 'scrap';
+        const receiptNo = generateReceiptNo('KHT');
+        const payments: KhataPaymentRecord[] = [
+          {
+            id: generateDocId('pay'),
+            date: billDate,
+            amount: totalPaid,
+            method: initialMethod,
+            note: 'Initial payment at bill time',
+            recordedAt: new Date().toISOString(),
+          },
+        ];
+
+        const base = {
+          ownerId: uid,
+          receiptNo,
+          billDate,
+          customerName,
+          mobileNumber,
+          sourceType: params.sourceType,
+          linkedDocId: params.docId,
+          linkedReceiptNo: sanitizeText(params.receiptNo || '', FIELD_LIMITS.receiptNo),
+          itemSummary,
+          totalAmount: Math.round(params.totalAmount * 100) / 100,
+          paidAmount: Math.round(totalPaid * 100) / 100,
+          remainingAmount: remaining,
+          status: 'partial' as KhataStatus,
+          payments,
+          notes,
+          clearedDate: '',
+        };
+
+        toCreate.push({
+          id: khataId,
+          ...base,
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        });
+        toWriteCloud.push({
+          id: khataId,
+          payload: {
+            ...base,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+        });
+      };
+
+      for (const s of sales) {
+        queueBill({
+          sourceType: 'battery',
+          docId: s.id,
+          receiptNo: s.receiptNo,
+          billDate: s.saleDate,
+          customerName: s.customerName,
+          mobileNumber: s.mobileNumber,
+          itemSummary: `${s.batteryName} (${s.capacityAh || '150'}Ah × ${s.quantity || 1})`,
+          totalAmount: Number(s.totalAmount) || 0,
+          paidCash: Number(s.paidCash) || 0,
+          paidBank: Number(s.paidBank) || 0,
+          paidScrap: Number(s.paidScrap) || 0,
+          notes: s.notes || '',
+        });
+      }
+
+      for (const t of tehzabSales) {
+        queueBill({
+          sourceType: 'tehzab',
+          docId: t.id,
+          receiptNo: t.receiptNo,
+          billDate: t.saleDate,
+          customerName: t.customerName,
+          mobileNumber: t.mobileNumber,
+          itemSummary: `${t.litersLabel || `${t.litersNumeric}L`} Tehzab × ${t.quantity || 1} pcs`,
+          totalAmount: Number(t.totalAmount) || 0,
+          paidCash: Number(t.paidCash) || 0,
+          paidBank: Number(t.paidBank) || 0,
+          paidScrap: Number(t.paidScrap) || 0,
+          notes: t.notes || '',
+        });
+      }
+
+      for (const c of chargingTickets) {
+        queueBill({
+          sourceType: 'charging',
+          docId: c.id,
+          receiptNo: c.receiptNo,
+          billDate: c.dropDate,
+          customerName: c.customerName,
+          mobileNumber: c.mobileNumber,
+          itemSummary: `${c.batteryName} (${c.voltage || '12V'})`,
+          totalAmount: Number(c.amount) || 0,
+          paidCash: Number(c.paidCash) || 0,
+          paidBank: Number(c.paidBank) || 0,
+          paidScrap: Number(c.paidScrap) || 0,
+          notes: c.notes || '',
+        });
+      }
+
+      if (toCreate.length === 0) {
+        if (!options?.silent) {
+          notify('info', 'Sab remaining amount wale bills already Khata mein maujood hain.');
+        }
+        return 0;
+      }
+
+      if (!options?.silent) {
+        for (const item of toCreate) {
+          if (item.linkedDocId) removeDismissedKhataBillId(uid, item.linkedDocId);
+        }
+      }
+
+      setKhataEntries((prev) => {
+        const existingIds = new Set(prev.map((k) => k.id));
+        const additions = toCreate.filter((e) => !existingIds.has(e.id));
+        if (additions.length === 0) return prev;
+        const next = sortByCreatedAtDesc([...additions, ...prev]);
+        writeLocalKhataEntries(uid, next);
+        return next;
+      });
+
+      for (const w of toWriteCloud) {
+        setDoc(doc(db, `shops/${uid}/khata`, w.id), w.payload).catch(() => {
+          // Safely kept in local Khata storage until firestore.rules are published
+        });
+      }
+
+      if (!options?.silent) {
+        notify('success', `${toCreate.length} remaining bill${toCreate.length === 1 ? '' : 's'} Khata mein add ho gaye!`);
+      }
+      return toCreate.length;
+    },
+    [sales, tehzabSales, chargingTickets, notify]
+  );
+
+  // Run one lightweight auto-sync pass after bills hydrate so past/unlinked partial bills appear in Khata
+  useEffect(() => {
+    if (!user || !user.emailVerified || dataLoading) return;
+    if (sales.length === 0 && tehzabSales.length === 0 && chargingTickets.length === 0) return;
+    const timer = window.setTimeout(() => {
+      void syncUnpaidBillsToKhata({ silent: true });
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [user, dataLoading, sales.length, tehzabSales.length, chargingTickets.length, syncUnpaidBillsToKhata]);
 
   // =========================================================================
   // Universal QR Bill Lookup (Combined Bills, Battery Sales, Charging, Returns, Tehzab, Claims, Khata)
@@ -6631,6 +6955,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       settleCustomerKhata,
       updateKhataEntry,
       deleteKhataEntry,
+      syncUnpaidBillsToKhata,
       createTerminalSale,
       updateTerminalSale,
       deleteTerminalSale,
@@ -6738,6 +7063,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       loadLocalFolderBackupForRestore,
       deleteLocalFolderFileByName,
       downloadOfflineHtmlReportNow,
+      syncUnpaidBillsToKhata,
     ]
   );
 

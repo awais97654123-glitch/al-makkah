@@ -15,6 +15,7 @@ import {
   FileText,
   ArrowUpRight,
   Calendar,
+  RefreshCw,
 } from 'lucide-react';
 import { useShop } from '../context/ShopContext';
 import type {
@@ -75,6 +76,7 @@ export function KhataPage({ onNavigate }: KhataPageProps) {
     clearKhataEntry,
     settleCustomerKhata,
     deleteKhataEntry,
+    syncUnpaidBillsToKhata,
     notify,
   } = useShop();
 
@@ -111,6 +113,7 @@ export function KhataPage({ onNavigate }: KhataPageProps) {
   const [mDate, setMDate] = useState(getTodayDateString());
   const [mNotes, setMNotes] = useState('');
   const [mSaving, setMSaving] = useState(false);
+  const [syncingBills, setSyncingBills] = useState(false);
 
   // Summary metrics (always from all real records)
   const summary = useMemo(() => {
@@ -414,6 +417,22 @@ export function KhataPage({ onNavigate }: KhataPageProps) {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={syncingBills}
+            onClick={async () => {
+              setSyncingBills(true);
+              try {
+                await syncUnpaidBillsToKhata({ silent: false });
+              } finally {
+                setSyncingBills(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-xs font-semibold hover:bg-amber-100 transition-colors cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingBills ? 'animate-spin' : ''}`} />
+            <span>{syncingBills ? 'Syncing...' : 'Sync Unpaid Bills'}</span>
+          </button>
           <button
             type="button"
             onClick={handleExportCsv}

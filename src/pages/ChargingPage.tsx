@@ -364,6 +364,7 @@ export const ChargingPage = React.memo(function ChargingPage({
         batteries,
         amount: totalAmt,
         paymentStatus: remainingDue <= 0 ? 'paid' : 'pending',
+        paidCash: paidNow.trim() || addToKhata ? paidNum : undefined,
         notes: notes.trim(),
       });
       if (remainingDue > 0 && (addToKhata || paidNow.trim() !== '')) {

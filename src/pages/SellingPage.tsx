@@ -30,7 +30,9 @@ export const SellingPage = React.memo(function SellingPage() {
     createBatterySale,
     updateBatterySale,
     deleteBatterySale,
+    khataEntries,
     createKhataEntry,
+    updateKhataEntry,
     setActiveReceipt,
     notify,
   } = useShop();
@@ -177,6 +179,47 @@ export const SellingPage = React.memo(function SellingPage() {
           paidScrap: parsedScrap ?? 0,
           notes: notes.trim(),
         });
+        const totalPaidNow = (parsedCash || 0) + (parsedBank || 0) + (parsedScrap || 0);
+        const remainingDue = Math.max(0, finalAmount - totalPaidNow);
+        const existingKhata = khataEntries.find(
+          (k) =>
+            k.linkedDocId === editingSale.id ||
+            (k.linkedReceiptNo === editingSale.receiptNo && k.sourceType === 'battery')
+        );
+        if (existingKhata) {
+          await updateKhataEntry(existingKhata.id, {
+            billDate: saleDate,
+            customerName: customerName.trim(),
+            mobileNumber: mobileNumber.trim(),
+            itemSummary: `${batteryName.trim()} (${capacityAh.trim() || '150'}Ah × ${Math.max(1, quantity)})`,
+            totalAmount: finalAmount,
+            paidAmount: totalPaidNow,
+            notes: notes.trim(),
+          });
+        } else if (remainingDue > 0 && (addToKhata || totalPaidNow > 0)) {
+          await createKhataEntry({
+            billDate: saleDate,
+            customerName: customerName.trim(),
+            mobileNumber: mobileNumber.trim(),
+            sourceType: 'battery',
+            linkedDocId: editingSale.id,
+            linkedReceiptNo: editingSale.receiptNo,
+            itemSummary: `${batteryName.trim()} (${capacityAh.trim() || '150'}Ah × ${Math.max(1, quantity)})`,
+            totalAmount: finalAmount,
+            paidAmount: totalPaidNow,
+            initialMethod:
+              (parsedCash || 0) >= (parsedBank || 0) && (parsedCash || 0) >= (parsedScrap || 0)
+                ? 'cash'
+                : (parsedBank || 0) >= (parsedScrap || 0)
+                  ? 'bank'
+                  : 'scrap',
+            notes: notes.trim(),
+          });
+          notify(
+            'info',
+            `Remaining ${formatCurrency(remainingDue, currency)} saved to ${customerName.trim()}'s Khata.`
+          );
+        }
         resetForm();
       } else {
         const createdSale = await createBatterySale({
@@ -574,9 +617,21 @@ export const SellingPage = React.memo(function SellingPage() {
             paidScrap={paidScrap}
             paidBank={paidBank}
             paidCash={paidCash}
-            onChangeScrap={setPaidScrap}
-            onChangeBank={setPaidBank}
-            onChangeCash={setPaidCash}
+            onChangeScrap={(val) => {
+              setPaidScrap(val);
+              const total = (Number(val) || 0) + (Number(paidBank) || 0) + (Number(paidCash) || 0);
+              if (total > 0 && total < finalAmount) setAddToKhata(true);
+            }}
+            onChangeBank={(val) => {
+              setPaidBank(val);
+              const total = (Number(paidScrap) || 0) + (Number(val) || 0) + (Number(paidCash) || 0);
+              if (total > 0 && total < finalAmount) setAddToKhata(true);
+            }}
+            onChangeCash={(val) => {
+              setPaidCash(val);
+              const total = (Number(paidScrap) || 0) + (Number(paidBank) || 0) + (Number(val) || 0);
+              if (total > 0 && total < finalAmount) setAddToKhata(true);
+            }}
             khataEnabled={
               !editingSale &&
               (addToKhata ||
