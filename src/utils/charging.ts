@@ -4,12 +4,75 @@ import type {
   ChargingTicket,
   PaymentStatus,
 } from '../types/pos';
+import { sanitizeId } from './validation';
 
 export interface ResolvedChargingBattery extends ChargingBatteryItem {
   id: string;
   handoverStatus: ChargingBatteryState['handoverStatus'];
   paymentStatus: PaymentStatus;
   deliveredDate: string;
+}
+
+export function normalizeChargingTicket(
+  id: string,
+  raw: Partial<ChargingTicket> & Record<string, unknown>
+): ChargingTicket {
+  const status: ChargingTicket['status'] =
+    raw.status === 'delivered' ? 'delivered' : raw.status === 'ready' ? 'ready' : 'charging';
+  const paymentStatus: PaymentStatus = raw.paymentStatus === 'paid' ? 'paid' : 'pending';
+  const deliveredDate = typeof raw.deliveredDate === 'string' ? raw.deliveredDate : '';
+
+  const rawBatteries = Array.isArray(raw.batteries) ? raw.batteries : undefined;
+  const batteries = rawBatteries
+    ? rawBatteries
+        .filter((b): b is ChargingBatteryItem => Boolean(b && typeof b === 'object'))
+        .map((b, index) => ({
+          ...b,
+          id:
+            typeof b.id === 'string' && b.id.trim().length > 0
+              ? b.id.trim()
+              : `${id}-battery-${index + 1}`,
+          batteryName:
+            typeof b.batteryName === 'string' && b.batteryName.trim().length > 0
+              ? b.batteryName
+              : typeof raw.batteryName === 'string'
+                ? raw.batteryName
+                : 'Battery',
+          voltage: typeof b.voltage === 'string' ? b.voltage : '150 Ah',
+          serialNumber: typeof b.serialNumber === 'string' ? b.serialNumber : '',
+          amount: Number.isFinite(Number(b.amount)) ? Number(b.amount) : 0,
+        }))
+    : undefined;
+
+  const batteryStates: Record<string, ChargingBatteryState> | undefined =
+    raw.batteryStates && typeof raw.batteryStates === 'object'
+      ? Object.fromEntries(
+          Object.entries(raw.batteryStates as Record<string, unknown>)
+            .filter(([, value]) => Boolean(value && typeof value === 'object'))
+            .map(([key, value]) => {
+              const st = value as Partial<ChargingBatteryState>;
+              return [
+                key,
+                {
+                  handoverStatus:
+                    st.handoverStatus === 'received' ? ('received' as const) : ('pending' as const),
+                  paymentStatus: st.paymentStatus === 'paid' ? ('paid' as const) : ('pending' as const),
+                  deliveredDate: typeof st.deliveredDate === 'string' ? st.deliveredDate : '',
+                },
+              ];
+            })
+        )
+      : undefined;
+
+  return {
+    ...(raw as ChargingTicket),
+    id,
+    status,
+    paymentStatus,
+    deliveredDate,
+    ...(batteries && batteries.length > 0 ? { batteries } : {}),
+    ...(batteryStates && Object.keys(batteryStates).length > 0 ? { batteryStates } : {}),
+  };
 }
 
 export function resolveChargingBatteries(ticket: ChargingTicket): ResolvedChargingBattery[] {
@@ -29,7 +92,11 @@ export function resolveChargingBatteries(ticket: ChargingTicket): ResolvedChargi
 
   return rows.map((battery, index) => {
     const id = battery.id || `${ticket.id}-battery-${index + 1}`;
-    const savedState = ticket.batteryStates?.[id];
+    const sanitizedId = sanitizeId(id);
+    const savedState =
+      ticket.batteryStates?.[id] ??
+      (sanitizedId ? ticket.batteryStates?.[sanitizedId] : undefined) ??
+      ticket.batteryStates?.[`${ticket.id}-battery-${index + 1}`];
     const alreadyDelivered = ticket.status === 'delivered';
 
     return {

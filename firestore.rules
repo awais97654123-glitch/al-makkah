@@ -698,6 +698,14 @@ service cloud.firestore {
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'paymentStatus', 'amount', 'batteries', 'batteryStates', 'paidCash', 'paidBank', 'paidScrap', 'notes', 'updatedAt'
               ])
+            ) ||
+            // Action 4: Settle Payment / Sync Handover Metadata after Delivery
+            (
+              existing().status == 'delivered'
+              && incoming().status == 'delivered'
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'paymentStatus', 'batteryStates', 'paidCash', 'paidBank', 'paidScrap', 'notes', 'updatedAt'
+              ])
             )
           )
           && isShopOwner(shopId);

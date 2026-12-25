@@ -38,7 +38,7 @@ import type { NavPage, ShopActivityLog } from '../types/pos';
 import { resolveReceiptShopName } from '../utils/qrBill';
 import { isChargingTicketDelivered } from '../utils/charging';
 import { ShopBrandLogo } from './ShopBrandLogo';
-import { OfflineIndicator } from './PWAInstallButton';
+import { OfflineIndicator, PWAInstallButton } from './PWAInstallButton';
 
 interface LayoutProps {
   activePage: NavPage;
@@ -476,7 +476,7 @@ const ToastStack = React.memo(function ToastStack() {
   if (toasts.length === 0) return null;
 
   return (
-    <div className="no-print fixed bottom-4 left-3 right-3 sm:left-auto sm:right-5 sm:bottom-5 z-50 flex flex-col gap-2 sm:max-w-sm sm:w-full pointer-events-none">
+    <div className="no-print fixed bottom-[68px] lg:bottom-5 left-3 right-3 sm:left-auto sm:right-5 z-50 flex flex-col gap-2 sm:max-w-sm sm:w-full pointer-events-none">
       {toasts.map((toast) => (
         <div
           key={toast.id}
@@ -962,6 +962,10 @@ export const Layout = React.memo(function Layout({
                         </span>
                       </div>
                     </button>
+                    <PWAInstallButton
+                      variant="menu"
+                      onAction={() => setProfileMenuOpen(false)}
+                    />
                   </div>
 
                   {/* Sign Out */}
@@ -1137,6 +1141,12 @@ export const Layout = React.memo(function Layout({
               {displayEmail && (
                 <p className="text-[11px] text-slate-500 truncate mb-3">{displayEmail}</p>
               )}
+              <div className="mb-2">
+                <PWAInstallButton
+                  variant="menu"
+                  onAction={() => setMobileMenuOpen(false)}
+                />
+              </div>
               <button
                 type="button"
                 disabled={mergeInProgress}
@@ -1145,7 +1155,7 @@ export const Layout = React.memo(function Layout({
                   void retryFirestoreSync();
                   void syncAndMergeAllData({ manual: true });
                 }}
-                className="w-full min-h-[40px] mb-2 flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-60 rounded-xl transition-colors cursor-pointer"
+                className="w-full min-h-[44px] mb-2 flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-60 rounded-xl transition-colors cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${mergeInProgress ? 'animate-spin' : ''}`} />
                 {mergeInProgress ? 'Merging...' : 'Sync & Merge Devices'}
@@ -1167,7 +1177,7 @@ export const Layout = React.memo(function Layout({
       )}
 
       {/* Full-Width Page Viewport */}
-      <main className="flex-1 px-3 sm:px-6 py-4 sm:py-6 max-w-[1600px] w-full mx-auto">
+      <main className="flex-1 px-3 sm:px-6 py-4 sm:py-6 pb-20 lg:pb-6 max-w-[1600px] w-full mx-auto">
         {firestoreSyncStatus === 'error' && (
           <div
             role="alert"
@@ -1191,6 +1201,65 @@ export const Layout = React.memo(function Layout({
         )}
         {children}
       </main>
+
+      {/* Mobile Bottom Thumb Navigation Bar */}
+      <nav
+        aria-label="Mobile quick navigation"
+        className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200/90 pb-safe shadow-[0_-2px_10px_rgba(15,23,42,0.04)]"
+      >
+        <div className="grid grid-cols-5 items-center h-[56px]">
+          {(
+            [
+              { id: 'selling' as const, label: 'Sell', icon: ShoppingCart, badge: 0 },
+              { id: 'charging' as const, label: 'Charging', icon: BatteryCharging, badge: activeChargingCount },
+              { id: 'khata' as const, label: 'Khata', icon: BookOpen, badge: openKhataCount },
+              { id: 'inventory' as const, label: 'Stock', icon: Package, badge: lowStockCount },
+            ]
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const isActive = activePage === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onTouchStart={() => onPrefetchPage?.(tab.id)}
+                onClick={() => handleSelectPage(tab.id)}
+                className={`relative flex flex-col items-center justify-center h-full gap-0.5 text-[10px] font-semibold transition-colors cursor-pointer ${
+                  isActive ? 'text-blue-700' : 'text-slate-500 active:text-slate-900'
+                }`}
+              >
+                <span className="relative">
+                  <Icon className="w-[19px] h-[19px]" />
+                  {tab.badge > 0 && (
+                    <span
+                      className={`absolute -top-1.5 -right-2.5 min-w-[15px] h-[15px] px-1 rounded-full text-[9px] font-mono-num font-bold flex items-center justify-center leading-none text-white ${
+                        tab.id === 'khata'
+                          ? 'bg-rose-600'
+                          : tab.id === 'inventory'
+                            ? 'bg-amber-600'
+                            : 'bg-blue-600'
+                      }`}
+                    >
+                      {tab.badge > 99 ? '99+' : tab.badge}
+                    </span>
+                  )}
+                </span>
+                <span className="leading-none truncate max-w-full px-0.5">{tab.label}</span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            className={`relative flex flex-col items-center justify-center h-full gap-0.5 text-[10px] font-semibold transition-colors cursor-pointer ${
+              mobileMenuOpen ? 'text-blue-700' : 'text-slate-500 active:text-slate-900'
+            }`}
+          >
+            <Menu className="w-[19px] h-[19px]" />
+            <span className="leading-none">More</span>
+          </button>
+        </div>
+      </nav>
 
       {/* Isolated Toast Notification Stack & Offline Status Indicator */}
       <ToastStack />

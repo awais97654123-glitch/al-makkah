@@ -185,6 +185,23 @@ export function UniversalBillScannerModal({
   const [batteryPaymentChoices, setBatteryPaymentChoices] = useState<Record<string, PaymentStatus>>(
     {}
   );
+  const [receivingBatteryId, setReceivingBatteryId] = useState<string | null>(null);
+  const receivingLockRef = useRef(false);
+
+  const handleDeliverChargingBattery = useCallback(
+    async (ticketId: string, batteryId: string, status: PaymentStatus) => {
+      if (receivingLockRef.current) return;
+      receivingLockRef.current = true;
+      setReceivingBatteryId(batteryId);
+      try {
+        await deliverChargingTicket(ticketId, batteryId, status);
+      } finally {
+        receivingLockRef.current = false;
+        setReceivingBatteryId(null);
+      }
+    },
+    [deliverChargingTicket]
+  );
 
   const inputRef = useRef<HTMLInputElement | null>(null);
 
@@ -1889,17 +1906,18 @@ export function UniversalBillScannerModal({
                               </select>
                               <button
                                 type="button"
+                                disabled={receivingBatteryId !== null}
                                 onClick={() =>
-                                  void deliverChargingTicket(
+                                  void handleDeliverChargingBattery(
                                     activeBill.data.id,
                                     battery.id,
                                     batteryPaymentChoices[battery.id] ?? battery.paymentStatus
                                   )
                                 }
-                                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-xs font-bold text-white hover:bg-emerald-800 cursor-pointer"
+                                className="inline-flex min-h-[40px] sm:h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-xs font-bold text-white hover:bg-emerald-800 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
                               >
                                 <CheckCircle2 className="h-3.5 w-3.5" />
-                                Mark Received
+                                {receivingBatteryId === battery.id ? 'Syncing…' : 'Mark Received'}
                               </button>
                             </div>
                           )}
@@ -1997,17 +2015,18 @@ export function UniversalBillScannerModal({
                                     </select>
                                     <button
                                       type="button"
+                                      disabled={receivingBatteryId !== null}
                                       onClick={() =>
-                                        void deliverChargingTicket(
+                                        void handleDeliverChargingBattery(
                                           ticket.id,
                                           battery.id,
                                           batteryPaymentChoices[battery.id] ?? battery.paymentStatus
                                         )
                                       }
-                                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-emerald-800 cursor-pointer"
+                                      className="inline-flex min-h-[40px] sm:min-h-0 items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-emerald-800 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
                                     >
                                       <CheckCircle2 className="h-3.5 w-3.5" />
-                                      Receive
+                                      {receivingBatteryId === battery.id ? 'Syncing…' : 'Receive'}
                                     </button>
                                   </div>
                                 </div>

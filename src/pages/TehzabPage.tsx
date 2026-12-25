@@ -410,13 +410,13 @@ export const TehzabPage = React.memo(function TehzabPage() {
                   Rate: {formatCurrency(ratePerLiter, currency)}/L
                 </span>
               </div>
-              <div className="grid grid-cols-4 gap-1.5 mb-2">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-2">
                 {LITER_OPTIONS.map((opt) => (
                   <button
                     key={opt.label}
                     type="button"
                     onClick={() => handleSelectLiter(opt.label, opt.liters)}
-                    className={`h-9 text-xs font-mono-num font-bold rounded-lg border transition-colors cursor-pointer ${
+                    className={`min-h-[42px] sm:h-9 text-xs font-mono-num font-bold rounded-lg border transition-colors cursor-pointer ${
                       Number(litersNumeric) === opt.liters && litersLabel === opt.label
                         ? 'bg-emerald-600 text-white border-emerald-600'
                         : 'bg-white text-slate-700 border-slate-200 hover:border-slate-400'

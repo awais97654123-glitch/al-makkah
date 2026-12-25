@@ -814,12 +814,14 @@ export function ReceiptModal() {
     Record<string, 'paid' | 'pending'>
   >({});
   const [undoingBatteryId, setUndoingBatteryId] = useState<string | null>(null);
+  const [receivingBatteryId, setReceivingBatteryId] = useState<string | null>(null);
 
   const hiddenQrCanvasRef = useRef<HTMLDivElement | null>(null);
   const printPortalRef = useRef<HTMLDivElement | null>(null);
   const printingLockRef = useRef(false);
   const lastAutoPrintedKeyRef = useRef<string | null>(null);
   const undoHandoverLockRef = useRef(false);
+  const receiveHandoverLockRef = useRef(false);
 
   const handleSelectPaperSize = (size: PrintPaperSize) => {
     setPaperSize(size);
@@ -1302,6 +1304,17 @@ export function ReceiptModal() {
       setUndoingBatteryId(null);
     }
   };
+  const handleReceiveBattery = async (batteryId: string, status: 'paid' | 'pending') => {
+    if (liveReceipt.kind !== 'charging' || receiveHandoverLockRef.current) return;
+    receiveHandoverLockRef.current = true;
+    setReceivingBatteryId(batteryId);
+    try {
+      await deliverChargingTicket(liveReceipt.data.id, batteryId, status);
+    } finally {
+      receiveHandoverLockRef.current = false;
+      setReceivingBatteryId(null);
+    }
+  };
   const liveBatteryWarranty =
     liveReceipt.kind === 'battery' ? evaluateBatteryWarranty(liveReceipt.data) : null;
   const isWarrantyOut =
@@ -1687,17 +1700,17 @@ export function ReceiptModal() {
                             </select>
                             <button
                               type="button"
+                              disabled={receivingBatteryId !== null || undoingBatteryId !== null}
                               onClick={() =>
-                                void deliverChargingTicket(
-                                  liveReceipt.data.id,
+                                void handleReceiveBattery(
                                   battery.id,
                                   chargingPaymentChoices[battery.id] ?? battery.paymentStatus
                                 )
                               }
-                              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-800 cursor-pointer"
+                              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700 px-3 py-2 sm:py-1.5 text-[11px] font-bold text-white hover:bg-emerald-800 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
                             >
                               <CheckCircle2 className="h-3.5 w-3.5" />
-                              Receive
+                              {receivingBatteryId === battery.id ? 'Syncing…' : 'Receive'}
                             </button>
                           </>
                         )}

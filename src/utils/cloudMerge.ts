@@ -492,9 +492,10 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
   const claimCreateOps: { refPath: string; id: string; data: Record<string, unknown> }[] = [];
   const chargingUpgrades: {
     id: string;
-    status: 'delivered';
-    deliveredDate: string;
-    batteryStates: Record<string, { handoverStatus: 'received'; paymentStatus: PaymentStatus; deliveredDate: string }>;
+    status: 'charging' | 'ready' | 'delivered';
+    paymentStatus: PaymentStatus;
+    deliveredDate?: string;
+    batteryStates: Record<string, { handoverStatus: 'pending' | 'received'; paymentStatus: PaymentStatus; deliveredDate: string }>;
   }[] = [];
   let skippedCount = 0;
 
@@ -600,27 +601,75 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
       if (existingPrimary) {
         const primaryUpdatedMs = getTimestampMillis(existingPrimary.updatedAt);
         const sourceUpdatedMs = getTimestampMillis(chg.updatedAt);
-        if (
-          existingPrimary.status !== 'delivered' &&
-          targetStatus === 'delivered' &&
-          sourceUpdatedMs > primaryUpdatedMs
-        ) {
-          const deliveredStates = Object.fromEntries(
-            resolveChargingBatteries(chg).map((b) => [
-              b.id,
-              {
-                handoverStatus: 'received' as const,
-                paymentStatus: 'paid' as const,
-                deliveredDate: resolvedDeliveredDate,
-              },
-            ])
-          );
-          chargingUpgrades.push({
-            id: cleanId,
-            status: 'delivered',
-            deliveredDate: resolvedDeliveredDate,
-            batteryStates: deliveredStates,
-          });
+        if (sourceUpdatedMs > primaryUpdatedMs) {
+          const primaryBatteries = resolveChargingBatteries(existingPrimary);
+          const sourceBatteries = resolveChargingBatteries(chg);
+          const sourceById = new Map(sourceBatteries.map((b) => [b.id, b]));
+          let hasUpgrade = false;
+          const nextStates: Record<
+            string,
+            { handoverStatus: 'pending' | 'received'; paymentStatus: PaymentStatus; deliveredDate: string }
+          > = {};
+
+          for (const pb of primaryBatteries) {
+            const sb = sourceById.get(pb.id);
+            const primaryReceived = pb.handoverStatus === 'received';
+            const sourceReceived = sb?.handoverStatus === 'received';
+            if (!primaryReceived && sourceReceived) {
+              hasUpgrade = true;
+              nextStates[pb.id] = {
+                handoverStatus: 'received',
+                paymentStatus: sb?.paymentStatus === 'paid' ? 'paid' : pb.paymentStatus,
+                deliveredDate:
+                  sanitizeText(sb?.deliveredDate || resolvedDeliveredDate || getTodayDateString(), 30) ||
+                  getTodayDateString(),
+              };
+            } else {
+              nextStates[pb.id] = {
+                handoverStatus: pb.handoverStatus,
+                paymentStatus: pb.paymentStatus,
+                deliveredDate: sanitizeText(pb.deliveredDate || '', 30),
+              };
+            }
+          }
+
+          const allReceived = Object.values(nextStates).every((s) => s.handoverStatus === 'received');
+          const allPaid = Object.values(nextStates).every((s) => s.paymentStatus === 'paid');
+
+          if (
+            existingPrimary.status !== 'delivered' &&
+            (targetStatus === 'delivered' || allReceived)
+          ) {
+            const finalStates = Object.fromEntries(
+              Object.entries(nextStates).map(([bid, st]) => [
+                bid,
+                {
+                  handoverStatus: 'received' as const,
+                  paymentStatus:
+                    targetStatus === 'delivered' && st.paymentStatus !== 'paid'
+                      ? (chg.paymentStatus === 'paid' ? 'paid' : st.paymentStatus)
+                      : st.paymentStatus,
+                  deliveredDate: st.deliveredDate || resolvedDeliveredDate || getTodayDateString(),
+                },
+              ])
+            );
+            chargingUpgrades.push({
+              id: cleanId,
+              status: 'delivered',
+              paymentStatus: allPaid || chg.paymentStatus === 'paid' ? 'paid' : 'pending',
+              deliveredDate: resolvedDeliveredDate || getTodayDateString(),
+              batteryStates: finalStates,
+            });
+          } else if (hasUpgrade) {
+            chargingUpgrades.push({
+              id: cleanId,
+              status: existingPrimary.status,
+              paymentStatus: allPaid ? 'paid' : 'pending',
+              batteryStates: nextStates,
+            });
+          } else {
+            skippedCount++;
+          }
         } else {
           skippedCount++;
         }
@@ -1117,29 +1166,31 @@ export async function mergeAllSourcesIntoPrimaryCloud(params: {
 
   for (let i = 0; i < chargingUpgrades.length; i += 100) {
     const slice = chargingUpgrades.slice(i, i + 100);
+    const buildUpgradePayload = (upd: (typeof chargingUpgrades)[number]) =>
+      upd.status === 'delivered' && upd.deliveredDate
+        ? {
+            status: upd.status,
+            paymentStatus: upd.paymentStatus,
+            deliveredDate: upd.deliveredDate,
+            batteryStates: upd.batteryStates,
+            updatedAt: serverTimestamp(),
+          }
+        : {
+            paymentStatus: upd.paymentStatus,
+            batteryStates: upd.batteryStates,
+            updatedAt: serverTimestamp(),
+          };
     try {
       const batch = writeBatch(primaryDb);
       for (const upd of slice) {
-        batch.update(doc(primaryDb, `shops/${uid}/charging`, upd.id), {
-          status: upd.status,
-          paymentStatus: 'paid',
-          deliveredDate: upd.deliveredDate,
-          batteryStates: upd.batteryStates,
-          updatedAt: serverTimestamp(),
-        });
+        batch.update(doc(primaryDb, `shops/${uid}/charging`, upd.id), buildUpgradePayload(upd));
       }
       await batch.commit();
       succeededUpgrades += slice.length;
     } catch {
       for (const upd of slice) {
         try {
-          await updateDoc(doc(primaryDb, `shops/${uid}/charging`, upd.id), {
-            status: upd.status,
-            paymentStatus: 'paid',
-            deliveredDate: upd.deliveredDate,
-            batteryStates: upd.batteryStates,
-            updatedAt: serverTimestamp(),
-          });
+          await updateDoc(doc(primaryDb, `shops/${uid}/charging`, upd.id), buildUpgradePayload(upd));
           succeededUpgrades += 1;
         } catch {
           failedCount += 1;

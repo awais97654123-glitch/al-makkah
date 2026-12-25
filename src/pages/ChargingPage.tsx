@@ -119,6 +119,8 @@ export const ChargingPage = React.memo(function ChargingPage({
   );
   const [undoingHandoverBatteryId, setUndoingHandoverBatteryId] = useState<string | null>(null);
   const undoHandoverLockRef = useRef(false);
+  const [receivingBatteryId, setReceivingBatteryId] = useState<string | null>(null);
+  const receivingLockRef = useRef(false);
 
   // Manual Charging Drop-off Entry Form
   const [dropDate, setDropDate] = useState(getTodayDateString());
@@ -224,6 +226,22 @@ export const ChargingPage = React.memo(function ChargingPage({
     } finally {
       undoHandoverLockRef.current = false;
       setUndoingHandoverBatteryId(null);
+    }
+  };
+
+  const handleDeliverBattery = async (
+    ticketId: string,
+    batteryId: string,
+    status: PaymentStatus
+  ) => {
+    if (receivingLockRef.current) return;
+    receivingLockRef.current = true;
+    setReceivingBatteryId(batteryId);
+    try {
+      await deliverChargingTicket(ticketId, batteryId, status);
+    } finally {
+      receivingLockRef.current = false;
+      setReceivingBatteryId(null);
     }
   };
 
@@ -1430,7 +1448,7 @@ export const ChargingPage = React.memo(function ChargingPage({
                                       battery.id
                                     )
                                   }
-                                  className="inline-flex h-9 items-center rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-bold text-amber-900 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60"
+                                  className="inline-flex min-h-[44px] sm:min-h-0 sm:h-9 items-center rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-bold text-amber-900 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60"
                                 >
                                   {undoingHandoverBatteryId === battery.id
                                     ? 'Updating…'
@@ -1438,7 +1456,7 @@ export const ChargingPage = React.memo(function ChargingPage({
                                 </button>
                               </div>
                             ) : (
-                              <div className="flex flex-wrap items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                                 <select
                                   aria-label={`Payment status for battery ${index + 1}`}
                                   value={batteryPaymentChoices[battery.id] ?? battery.paymentStatus}
@@ -1448,24 +1466,25 @@ export const ChargingPage = React.memo(function ChargingPage({
                                       [battery.id]: event.target.value as PaymentStatus,
                                     }))
                                   }
-                                  className="h-9 rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold"
+                                  className="flex-1 sm:flex-none min-h-[44px] sm:min-h-0 sm:h-9 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold"
                                 >
                                   <option value="paid">Fee Paid</option>
                                   <option value="pending">Fee Pending</option>
                                 </select>
                                 <button
                                   type="button"
+                                  disabled={receivingBatteryId !== null || undoingHandoverBatteryId !== null}
                                   onClick={() =>
-                                    void deliverChargingTicket(
+                                    void handleDeliverBattery(
                                       selectedTicket.id,
                                       battery.id,
                                       batteryPaymentChoices[battery.id] ?? battery.paymentStatus
                                     )
                                   }
-                                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-xs font-bold text-white hover:bg-emerald-800 cursor-pointer"
+                                  className="flex-1 sm:flex-none justify-center inline-flex min-h-[44px] sm:min-h-0 sm:h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-xs font-bold text-white hover:bg-emerald-800 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
                                 >
                                   <CheckCircle2 className="h-3.5 w-3.5" />
-                                  Mark Received
+                                  {receivingBatteryId === battery.id ? 'Syncing…' : 'Mark Received'}
                                 </button>
                               </div>
                             )}

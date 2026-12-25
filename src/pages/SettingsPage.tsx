@@ -1674,7 +1674,7 @@ export const SettingsPage = React.memo(function SettingsPage() {
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-x-6 divide-y divide-slate-100">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 divide-y divide-slate-100">
                     {liveCollections.map((col) => (
                       <div
                         key={col.label}

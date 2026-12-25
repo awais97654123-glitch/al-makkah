@@ -18,9 +18,9 @@ import {
 import {
   collection,
   doc,
-  FieldPath,
   getDoc,
   getDocFromServer,
+  getDocsFromServer,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -94,6 +94,7 @@ import { findMatchingInventoryItem } from '../utils/profit';
 import {
   getChargingHandoverSummary,
   getChargingTicketPaymentStatus,
+  normalizeChargingTicket,
   resolveChargingBatteries,
 } from '../utils/charging';
 import { installGlobalErrorCapture, logIncident } from '../utils/diagnostics';
@@ -909,9 +910,15 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     )
   );
   const [sales, setSales] = useState<BatterySale[]>(initialWarm?.sales ?? []);
-  const [chargingTickets, setChargingTickets] = useState<ChargingTicket[]>(
-    initialWarm?.chargingTickets ?? []
+  const [chargingTickets, setChargingTickets] = useState<ChargingTicket[]>(() =>
+    sortByCreatedAtDesc(
+      (initialWarm?.chargingTickets ?? []).map((item) =>
+        normalizeChargingTicket(item.id, item as unknown as Record<string, unknown>)
+      )
+    )
   );
+  const chargingTicketsRef = React.useRef<ChargingTicket[]>(chargingTickets);
+  chargingTicketsRef.current = chargingTickets;
   const [returns, setReturns] = useState<BatteryReturn[]>(initialWarm?.returns ?? []);
   const [tehzabSales, setTehzabSales] = useState<TehzabSale[]>(
     initialWarm?.tehzabSales ?? []
@@ -931,6 +938,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const [combinedBills, setCombinedBills] = useState<CombinedBill[]>(
     initialWarm?.combinedBills ?? []
   );
+  const combinedBillsRef = React.useRef<CombinedBill[]>(combinedBills);
+  combinedBillsRef.current = combinedBills;
   const [khataEntries, setKhataEntries] = useState<KhataEntry[]>(() => {
     const uid = initialWarm?.uid;
     const local = uid ? readLocalKhataEntries(uid) : [];
@@ -1073,6 +1082,178 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     setFirestoreSyncStatus('error');
   }, []);
 
+  const serverRefreshInFlightRef = React.useRef(false);
+  const lastServerRefreshTsRef = React.useRef(0);
+
+  const refreshLiveServerState = useCallback(async (force = false) => {
+    const activeUser = auth.currentUser;
+    if (!activeUser || !activeUser.emailVerified) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (serverRefreshInFlightRef.current) return;
+    const now = Date.now();
+    if (!force && now - lastServerRefreshTsRef.current < 10000) return;
+
+    serverRefreshInFlightRef.current = true;
+    lastServerRefreshTsRef.current = now;
+    const uid = activeUser.uid;
+    const gen = syncGenerationRef.current;
+
+    try {
+      const fetchSub = (name: string) =>
+        getDocsFromServer(query(collection(db, `shops/${uid}/${name}`), where('ownerId', '==', uid)));
+
+      const [chgRes, invRes, salesRes, tzbRes, trmRes, cbRes, retRes, expRes, wcRes, bcRes, khRes] =
+        await Promise.allSettled([
+          fetchSub('charging'),
+          fetchSub('inventory'),
+          fetchSub('sales'),
+          fetchSub('tehzabSales'),
+          fetchSub('terminalSales'),
+          fetchSub('combinedBills'),
+          fetchSub('returns'),
+          fetchSub('expenses'),
+          fetchSub('warrantyClaims'),
+          fetchSub('barcodeItems'),
+          khataCloudDeniedRef.current ? Promise.reject(new Error('skipped')) : fetchSub('khata'),
+        ]);
+
+      if (gen !== syncGenerationRef.current || auth.currentUser?.uid !== uid) return;
+
+      if (chgRes.status === 'fulfilled') {
+        setChargingTickets(
+          sortByCreatedAtDesc(
+            chgRes.value.docs.map((d) =>
+              normalizeChargingTicket(d.id, d.data() as Record<string, unknown>)
+            )
+          )
+        );
+      }
+      if (invRes.status === 'fulfilled') {
+        setInventory(
+          sortByCreatedAtDesc(
+            invRes.value.docs.map((d) =>
+              normalizeInventoryDoc(d.id, d.data() as Record<string, unknown>)
+            )
+          )
+        );
+      }
+      if (salesRes.status === 'fulfilled') {
+        setSales(
+          sortByCreatedAtDesc(
+            salesRes.value.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<BatterySale, 'id'>),
+            }))
+          )
+        );
+      }
+      if (tzbRes.status === 'fulfilled') {
+        setTehzabSales(
+          sortByCreatedAtDesc(
+            tzbRes.value.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<TehzabSale, 'id'>),
+            }))
+          )
+        );
+      }
+      if (trmRes.status === 'fulfilled') {
+        setTerminalSales(
+          sortByCreatedAtDesc(
+            trmRes.value.docs.map((d) => {
+              const data = d.data() as Partial<TerminalSale>;
+              const quantity = Math.max(1, Math.round(Number(data.quantity) || 1));
+              return {
+                id: d.id,
+                ...data,
+                ownerId: data.ownerId || uid,
+                saleDate: data.saleDate || getTodayDateString(),
+                terminalName: data.terminalName || 'Terminal',
+                price: Number(data.price) || Number(data.unitPrice) * quantity || 0,
+                receiptNo: data.receiptNo || getTerminalReceiptNo({ id: d.id }),
+                quantity,
+                unitPrice: Number(data.unitPrice) || Number(data.price) / quantity || 0,
+                customerName: data.customerName || 'Walk-in Customer',
+                mobileNumber: data.mobileNumber || '',
+                notes: data.notes || '',
+              };
+            })
+          )
+        );
+      }
+      if (cbRes.status === 'fulfilled') {
+        setCombinedBills(
+          sortByCreatedAtDesc(
+            cbRes.value.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<CombinedBill, 'id'>),
+            }))
+          )
+        );
+      }
+      if (retRes.status === 'fulfilled') {
+        setReturns(
+          sortByCreatedAtDesc(
+            retRes.value.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<BatteryReturn, 'id'>),
+            }))
+          )
+        );
+      }
+      if (expRes.status === 'fulfilled') {
+        setExpenses(
+          sortByCreatedAtDesc(
+            expRes.value.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<ShopExpense, 'id'>),
+            }))
+          )
+        );
+      }
+      if (wcRes.status === 'fulfilled') {
+        setWarrantyClaims(
+          sortByCreatedAtDesc(
+            wcRes.value.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<WarrantyClaim, 'id'>),
+            }))
+          )
+        );
+      }
+      if (bcRes.status === 'fulfilled') {
+        setBarcodeItems(
+          sortByCreatedAtDesc(
+            bcRes.value.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<ShopBarcodeItem, 'id'>),
+            }))
+          )
+        );
+      }
+      if (khRes.status === 'fulfilled') {
+        const cloudItems = khRes.value.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<KhataEntry, 'id'>),
+        }));
+        const cloudIds = new Set(cloudItems.map((k) => k.id));
+        const unsyncedLocal = readLocalKhataEntries(uid).filter((k) => !cloudIds.has(k.id));
+        const merged = sortByCreatedAtDesc([...cloudItems, ...unsyncedLocal]);
+        setKhataEntries(merged);
+        writeLocalKhataEntries(uid, merged);
+      }
+
+      if (chgRes.status === 'fulfilled') {
+        setLastCloudSyncAt(new Date().toISOString());
+        if (syncErrorsRef.current.size === 0) {
+          setFirestoreSyncStatus('synced');
+        }
+      }
+    } finally {
+      serverRefreshInFlightRef.current = false;
+    }
+  }, []);
+
   const retryFirestoreSync = useCallback(async () => {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       setFirestoreSyncStatus('offline');
@@ -1082,15 +1263,16 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     setFirestoreSyncStatus('syncing');
     try {
       await reconnectFirestoreNetwork();
-      await flushPendingFirestoreWrites(5000);
+      await flushPendingFirestoreWrites(5000).catch(() => {});
+      await refreshLiveServerState(true);
       syncErrorsRef.current.delete('manual-retry');
       const errors = Array.from(syncErrorsRef.current.values());
       setFirestoreSyncError(errors.length > 0 ? errors.join(' · ') : null);
-      setFirestoreSyncStatus(errors.length > 0 ? 'error' : 'syncing');
+      setFirestoreSyncStatus(errors.length > 0 ? 'error' : 'synced');
     } catch (error) {
       reportSyncError('manual-retry', error, syncGenerationRef.current);
     }
-  }, [reportSyncError]);
+  }, [reportSyncError, refreshLiveServerState]);
 
   if (fatalError) {
     throw fatalError;
@@ -1229,9 +1411,10 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       if (auth.currentUser) setFirestoreSyncStatus('syncing');
 
       void reconnectFirestoreNetwork()
-        .then(() => flushPendingFirestoreWrites(5000))
+        .then(() => flushPendingFirestoreWrites(5000).catch(() => {}))
         .then(() => {
           if (auth.currentUser && auth.currentUser.emailVerified) {
+            void refreshLiveServerState(forceTokenRefresh);
             void syncAndMergeRef.current?.({ manual: false });
           }
         })
@@ -1269,7 +1452,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       document.removeEventListener('visibilitychange', handleVisibilityRecovery);
       window.removeEventListener('pageshow', handlePageShow);
     };
-  }, []);
+  }, [refreshLiveServerState]);
 
   const resolveActiveUser = useCallback(async (): Promise<User> => {
     if (auth.currentUser) return auth.currentUser;
@@ -1419,7 +1602,13 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
               )
             );
             setSales(warm.sales);
-            setChargingTickets(warm.chargingTickets);
+            setChargingTickets(
+              sortByCreatedAtDesc(
+                (warm.chargingTickets ?? []).map((item) =>
+                  normalizeChargingTicket(item.id, item as unknown as Record<string, unknown>)
+                )
+              )
+            );
             setReturns(warm.returns);
             setTehzabSales(warm.tehzabSales);
             setTerminalSales(warm.terminalSales ?? []);
@@ -1696,10 +1885,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       { includeMetadataChanges: true },
       (snapshot) => {
         reportSyncSnapshot('charging', snapshot.metadata, generation);
-        const items = snapshot.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<ChargingTicket, 'id'>),
-        }));
+        const items = snapshot.docs.map((d) =>
+          normalizeChargingTicket(d.id, d.data() as Record<string, unknown>)
+        );
         setChargingTickets(sortByCreatedAtDesc(items));
       },
       (error) => {
@@ -2469,6 +2657,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     };
 
     // 1. Instant UI update + open Receipt immediately (0ms wait!)
+    const prevInvQty = matchedInv ? matchedInv.quantity : null;
     setSales((prev) => [createdRecord, ...prev.filter((s) => s.id !== id)]);
     const remainingStock = matchedInv ? Math.max(0, matchedInv.quantity - quantity) : null;
     if (matchedInv && remainingStock !== null) {
@@ -2488,7 +2677,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       refNo: receiptNo,
     });
 
-    // 2. Atomic Firestore write in background
+    // 2. Atomic Firestore write in background (rollback UI if cloud rejects!)
     const batch = writeBatch(db);
     batch.set(doc(db, `shops/${activeUser.uid}/sales`, id), payload);
     if (matchedInv && remainingStock !== null) {
@@ -2498,6 +2687,13 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       });
     }
     batch.commit().catch((error) => {
+      setSales((prev) => prev.filter((s) => s.id !== id));
+      if (matchedInv && prevInvQty !== null) {
+        setInventory((prev) =>
+          prev.map((item) => (item.id === invId ? { ...item, quantity: prevInvQty } : item))
+        );
+      }
+      notify('error', `Sale ${receiptNo} cloud mein save nahi hua — dobara try karein.`);
       captureFirestoreError(error, OperationType.CREATE, path);
     });
 
@@ -2821,6 +3017,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     });
 
     setDoc(doc(db, `shops/${activeUser.uid}/charging`, id), payload).catch((error) => {
+      setChargingTickets((prev) => prev.filter((c) => c.id !== id));
+      notify('error', `Charging bill ${receiptNo} cloud mein save nahi hua — dobara try karein.`);
       captureFirestoreError(error, OperationType.CREATE, path);
     });
 
@@ -2831,7 +3029,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const activeUser = await resolveActiveUser();
     const cleanId = sanitizeId(id);
     const path = `shops/${activeUser.uid}/charging/${cleanId}`;
-    const ticket = chargingTickets.find((t) => t.id === cleanId);
+    const previousTicket = chargingTicketsRef.current.find((t) => t.id === cleanId);
     setChargingTickets((prev) =>
       prev.map((t) =>
         t.id === cleanId ? { ...t, status: 'ready', updatedAt: Timestamp.now() } : t
@@ -2842,15 +3040,19 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       category: 'charging',
       action: 'charging_ready',
       title: 'Charging Marked Ready',
-      detail: ticket
-        ? `${ticket.customerName} · ${ticket.batteryName} marked Ready for Pickup.`
+      detail: previousTicket
+        ? `${previousTicket.customerName} · ${previousTicket.batteryName} marked Ready for Pickup.`
         : 'Charging ticket marked ready.',
-      refNo: ticket?.receiptNo || '',
+      refNo: previousTicket?.receiptNo || '',
     });
     updateDoc(doc(db, `shops/${activeUser.uid}/charging`, cleanId), {
       status: 'ready',
       updatedAt: serverTimestamp(),
     }).catch((error) => {
+      if (previousTicket) {
+        setChargingTickets((prev) => prev.map((t) => (t.id === cleanId ? previousTicket : t)));
+      }
+      notify('error', 'Ready status cloud mein save nahi hua — dobara try karein.');
       captureFirestoreError(error, OperationType.UPDATE, path);
     });
   };
@@ -2860,109 +3062,110 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     batteryId,
     batteryPaymentStatus = 'paid'
   ) => {
-    const activeUser = await resolveActiveUser();
-    const cleanId = sanitizeId(id);
-    const path = `shops/${activeUser.uid}/charging/${cleanId}`;
-    const today = getTodayDateString();
-    const ticket = chargingTickets.find((t) => t.id === cleanId);
-
-    if (batteryId) {
-      if (!ticket) {
-        notify('error', 'Charging bill is not available. Refresh the list and try again.');
+    let path: string | null = null;
+    try {
+      const activeUser = await resolveActiveUser();
+      const uid = activeUser.uid;
+      const cleanId = sanitizeId(id);
+      if (!cleanId) {
+        notify('error', 'Charging bill ID invalid hai.');
         return;
       }
-      const cleanBatteryId = sanitizeId(batteryId);
-      const battery = resolveChargingBatteries(ticket).find((item) => item.id === cleanBatteryId);
-      if (!battery) {
-        notify('error', 'Battery row was not found on this bill.');
-        return;
-      }
-      if (battery.handoverStatus === 'received') {
-        notify('info', `${battery.batteryName} is already marked received.`);
-        return;
-      }
+      path = `shops/${uid}/charging/${cleanId}`;
+      const ticketRef = doc(db, path);
+      const today = getTodayDateString();
+      const previousTicket = chargingTicketsRef.current.find((t) => t.id === cleanId) || null;
+      const previousCombinedBills = combinedBillsRef.current;
 
-      const batteryState = {
-        handoverStatus: 'received' as const,
-        paymentStatus: batteryPaymentStatus,
-        deliveredDate: today,
-      };
-      const nextBatteryStates = {
-        ...(ticket.batteryStates || {}),
-        [cleanBatteryId]: batteryState,
-      };
-      const projectedTicket: ChargingTicket = {
-        ...ticket,
-        batteryStates: nextBatteryStates,
-      };
-      const handoverSummary = getChargingHandoverSummary(projectedTicket);
-      const resolvedBatteries = resolveChargingBatteries(projectedTicket);
-      const allPaid = resolvedBatteries.every((item) => item.paymentStatus === 'paid');
-
-      setChargingTickets((prev) =>
-        prev.map((current) =>
-          current.id === cleanId
-            ? {
-                ...current,
-                batteryStates: nextBatteryStates,
-                ...(handoverSummary.isComplete
-                  ? { status: 'delivered' as const, deliveredDate: today }
-                  : {}),
-                paymentStatus: allPaid ? 'paid' : 'pending',
-                updatedAt: Timestamp.now(),
-              }
-            : current
-        )
-      );
-      notify(
-        'success',
-        `${battery.batteryName} marked received and ${
-          batteryPaymentStatus === 'paid' ? 'paid' : 'payment pending'
-        }.`
-      );
-      void logActivity({
-        category: 'charging',
-        action: 'charging_deliver',
-        title: 'Charging Battery Handed Over',
-        detail: `${ticket.customerName} · ${battery.batteryName} · ${
-          batteryPaymentStatus === 'paid' ? 'Paid' : 'Payment pending'
-        }${handoverSummary.isComplete ? ' · All batteries received' : ''}.`,
-        refNo: ticket.receiptNo,
-      });
-
-      const batteryRef = doc(db, `shops/${activeUser.uid}/charging`, cleanId);
-      const updatePromise = handoverSummary.isComplete
-        ? updateDoc(
-            batteryRef,
-            new FieldPath('batteryStates', cleanBatteryId),
-            batteryState,
-            'paymentStatus',
-            allPaid ? 'paid' : 'pending',
-            'status',
-            'delivered',
-            'deliveredDate',
-            today,
-            'updatedAt',
-            serverTimestamp()
+      const findParentCombined = (currentTicket: ChargingTicket) =>
+        combinedBillsRef.current.find((b) =>
+          b.items.some(
+            (it) =>
+              it.category === 'charging' &&
+              (it.linkedDocId === cleanId ||
+                Boolean(it.linkedReceiptNo && it.linkedReceiptNo === currentTicket.receiptNo))
           )
-        : updateDoc(
-            batteryRef,
-            new FieldPath('batteryStates', cleanBatteryId),
-            batteryState,
-            'paymentStatus',
-            allPaid ? 'paid' : 'pending',
-            'updatedAt',
-            serverTimestamp()
-          );
-      updatePromise.catch((error) => {
-        captureFirestoreError(error, OperationType.UPDATE, path);
-      });
-      return;
-    }
+        );
 
-    const batteryStates = ticket
-      ? Object.fromEntries(
-          resolveChargingBatteries(ticket).map((battery) => [
+      const computeDelivery = (currentTicket: ChargingTicket) => {
+        const resolvedBatteries = resolveChargingBatteries(currentTicket);
+        const targetSanitizedId = batteryId ? sanitizeId(batteryId) : '';
+
+        if (batteryId) {
+          const selectedBattery =
+            resolvedBatteries.find((item) => item.id === batteryId) ||
+            resolvedBatteries.find((item) => sanitizeId(item.id) === targetSanitizedId) ||
+            (resolvedBatteries.length === 1 ? resolvedBatteries[0] : undefined);
+          if (!selectedBattery) {
+            throw new Error('Battery row was not found on this bill.');
+          }
+          if (selectedBattery.handoverStatus === 'received') {
+            return { alreadyReceived: true as const, batteryName: selectedBattery.batteryName };
+          }
+
+          const nextBatteryStates = Object.fromEntries(
+            resolvedBatteries.map((item) => [
+              item.id,
+              item.id === selectedBattery.id
+                ? {
+                    handoverStatus: 'received' as const,
+                    paymentStatus: batteryPaymentStatus,
+                    deliveredDate: today,
+                  }
+                : {
+                    handoverStatus: item.handoverStatus,
+                    paymentStatus: item.paymentStatus,
+                    deliveredDate: item.deliveredDate || '',
+                  },
+            ])
+          );
+
+          const projectedTicket: ChargingTicket = {
+            ...currentTicket,
+            batteryStates: nextBatteryStates,
+          };
+          const handoverSummary = getChargingHandoverSummary(projectedTicket);
+          const allPaid = resolveChargingBatteries(projectedTicket).every(
+            (item) => item.paymentStatus === 'paid'
+          );
+          const nextPaymentStatus: PaymentStatus = allPaid ? 'paid' : 'pending';
+          const shouldComplete = handoverSummary.isComplete && currentTicket.status !== 'delivered';
+
+          const updatePayload: Record<string, unknown> = shouldComplete
+            ? {
+                batteryStates: nextBatteryStates,
+                paymentStatus: nextPaymentStatus,
+                status: 'delivered',
+                deliveredDate: today,
+                updatedAt: serverTimestamp(),
+              }
+            : {
+                batteryStates: nextBatteryStates,
+                paymentStatus: nextPaymentStatus,
+                updatedAt: serverTimestamp(),
+              };
+
+          return {
+            alreadyReceived: false as const,
+            batteryName: selectedBattery.batteryName,
+            completeBill: shouldComplete || currentTicket.status === 'delivered',
+            updatePayload,
+            nextTicket: normalizeChargingTicket(cleanId, {
+              ...currentTicket,
+              batteryStates: nextBatteryStates,
+              paymentStatus: nextPaymentStatus,
+              ...(shouldComplete ? { status: 'delivered' as const, deliveredDate: today } : {}),
+              updatedAt: Timestamp.now(),
+            } as unknown as Record<string, unknown>),
+            activityDetail: `${currentTicket.customerName} · ${selectedBattery.batteryName} · ${
+              batteryPaymentStatus === 'paid' ? 'Paid' : 'Payment pending'
+            }${handoverSummary.isComplete ? ' · All batteries received' : ''}.`,
+          };
+        }
+
+        // Full-ticket delivery
+        const nextBatteryStates = Object.fromEntries(
+          resolvedBatteries.map((battery) => [
             battery.id,
             {
               handoverStatus: 'received' as const,
@@ -2970,79 +3173,202 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
               deliveredDate: today,
             },
           ])
-        )
-      : undefined;
-    setChargingTickets((prev) =>
-      prev.map((t) =>
-        t.id === cleanId
-          ? {
-              ...t,
-              ...(batteryStates ? { batteryStates } : {}),
-              status: 'delivered',
-              paymentStatus: 'paid',
-              deliveredDate: today,
-              updatedAt: Timestamp.now(),
-            }
-          : t
-      )
-    );
-    notify('success', 'Battery handed over & marked Paid.');
-    void logActivity({
-      category: 'charging',
-      action: 'charging_deliver',
-      title: 'Charging Battery Handed Over',
-      detail: ticket
-        ? `${ticket.customerName} · ${ticket.batteryName} marked RECEIVED & Paid (${ticket.amount}).`
-        : 'Charging battery marked received & paid.',
-      refNo: ticket?.receiptNo || '',
-    });
-    const batch = writeBatch(db);
-    batch.update(doc(db, `shops/${activeUser.uid}/charging`, cleanId), {
-      ...(batteryStates ? { batteryStates } : {}),
-      status: 'delivered',
-      paymentStatus: 'paid',
-      deliveredDate: today,
-      updatedAt: serverTimestamp(),
-    });
+        );
+        return {
+          alreadyReceived: false as const,
+          batteryName: currentTicket.batteryName,
+          completeBill: true,
+          updatePayload: {
+            batteryStates: nextBatteryStates,
+            status: 'delivered',
+            paymentStatus: 'paid',
+            deliveredDate: today,
+            updatedAt: serverTimestamp(),
+          } as Record<string, unknown>,
+          nextTicket: normalizeChargingTicket(cleanId, {
+            ...currentTicket,
+            batteryStates: nextBatteryStates,
+            status: 'delivered' as const,
+            paymentStatus: 'paid' as const,
+            deliveredDate: today,
+            updatedAt: Timestamp.now(),
+          } as unknown as Record<string, unknown>),
+          activityDetail: `${currentTicket.customerName} · ${currentTicket.batteryName} marked RECEIVED & Paid (${currentTicket.amount}).`,
+        };
+      };
 
-    // If this charging ticket belongs to a combined bill whose payment was pending and all its charging items are now delivered, mark combined bill Paid too
-    const parentCombined = combinedBills.find((b) =>
-      b.items.some(
-        (it) =>
-          it.category === 'charging' &&
-          (it.linkedDocId === cleanId ||
-            (ticket && it.linkedReceiptNo && it.linkedReceiptNo === ticket.receiptNo))
-      )
-    );
-    if (parentCombined && parentCombined.paymentStatus === 'pending') {
-      const otherPending = parentCombined.items.some((it) => {
-        if (it.category !== 'charging') return false;
-        if (it.linkedDocId === cleanId) return false;
-        const linked = chargingTickets.find(
-          (t) =>
-            (it.linkedDocId && t.id === it.linkedDocId) ||
-            (it.linkedReceiptNo && t.receiptNo === it.linkedReceiptNo)
-        );
-        return linked ? linked.status !== 'delivered' : false;
-      });
-      if (!otherPending) {
-        setCombinedBills((prev) =>
-          prev.map((b) =>
-            b.id === parentCombined.id
-              ? { ...b, paymentStatus: 'paid', updatedAt: Timestamp.now() }
-              : b
-          )
-        );
-        batch.update(doc(db, `shops/${activeUser.uid}/combinedBills`, parentCombined.id), {
-          paymentStatus: 'paid',
-          updatedAt: serverTimestamp(),
+      const shouldUpdateCombined = (
+        currentTicket: ChargingTicket,
+        completeBill: boolean
+      ): CombinedBill | null => {
+        if (!completeBill) return null;
+        const parentCombined = findParentCombined(currentTicket);
+        if (!parentCombined || parentCombined.paymentStatus !== 'pending') return null;
+        const otherPending = parentCombined.items.some((it) => {
+          if (it.category !== 'charging') return false;
+          if (it.linkedDocId === cleanId) return false;
+          const linked = chargingTicketsRef.current.find(
+            (t) =>
+              (it.linkedDocId && t.id === it.linkedDocId) ||
+              (it.linkedReceiptNo && t.receiptNo === it.linkedReceiptNo)
+          );
+          return linked ? linked.status !== 'delivered' : false;
         });
-      }
-    }
+        return otherPending ? null : parentCombined;
+      };
 
-    batch.commit().catch((error) => {
+      // Optimistically apply update for instant UX, always capturing rollback snapshot
+      let optimisticCombined: CombinedBill | null = null;
+      if (previousTicket) {
+        const optimisticResult = computeDelivery(previousTicket);
+        if (optimisticResult.alreadyReceived) {
+          notify('info', `${optimisticResult.batteryName} is already marked received.`);
+          return;
+        }
+        const nextOptimisticTicket = optimisticResult.nextTicket;
+        setChargingTickets((prev) =>
+          prev.map((t) => (t.id === cleanId ? nextOptimisticTicket : t))
+        );
+        optimisticCombined = shouldUpdateCombined(previousTicket, optimisticResult.completeBill);
+        if (optimisticCombined) {
+          const combinedId = optimisticCombined.id;
+          setCombinedBills((prev) =>
+            prev.map((b) =>
+              b.id === combinedId
+                ? { ...b, paymentStatus: 'paid', updatedAt: Timestamp.now() }
+                : b
+            )
+          );
+        }
+      }
+
+      const rollbackOptimistic = () => {
+        if (previousTicket) {
+          setChargingTickets((prev) =>
+            prev.map((t) => (t.id === cleanId ? previousTicket : t))
+          );
+        }
+        if (optimisticCombined) {
+          setCombinedBills(previousCombinedBills);
+        }
+      };
+
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      const runBatchFallback = async () => {
+        if (!previousTicket) {
+          throw new Error('Charging bill is not available. Refresh the list and try again.');
+        }
+        const computed = computeDelivery(previousTicket);
+        if (computed.alreadyReceived) return computed;
+        const batch = writeBatch(db);
+        batch.update(ticketRef, computed.updatePayload);
+        const combinedToUpdate = shouldUpdateCombined(previousTicket, computed.completeBill);
+        if (combinedToUpdate) {
+          batch.update(doc(db, `shops/${uid}/combinedBills`, combinedToUpdate.id), {
+            paymentStatus: 'paid',
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+        return computed;
+      };
+
+      let finalResult: ReturnType<typeof computeDelivery>;
+      if (!isOnline) {
+        try {
+          finalResult = await runBatchFallback();
+        } catch (err) {
+          rollbackOptimistic();
+          throw err;
+        }
+      } else {
+        try {
+          finalResult = await runTransaction(db, async (transaction) => {
+            const snapshot = await transaction.get(ticketRef);
+            if (!snapshot.exists()) {
+              throw new Error('Charging bill cloud par nahi mila. Refresh karke dobara try karein.');
+            }
+            const authoritativeTicket = normalizeChargingTicket(
+              cleanId,
+              snapshot.data() as Record<string, unknown>
+            );
+            const computed = computeDelivery(authoritativeTicket);
+            if (computed.alreadyReceived) return computed;
+
+            transaction.update(ticketRef, computed.updatePayload);
+            const combinedToUpdate = shouldUpdateCombined(
+              authoritativeTicket,
+              computed.completeBill
+            );
+            if (combinedToUpdate) {
+              transaction.update(doc(db, `shops/${uid}/combinedBills`, combinedToUpdate.id), {
+                paymentStatus: 'paid',
+                updatedAt: serverTimestamp(),
+              });
+            }
+            return computed;
+          });
+        } catch (txError) {
+          const msg = (txError instanceof Error ? txError.message : String(txError)).toLowerCase();
+          const code =
+            typeof txError === 'object' && txError !== null && 'code' in txError
+              ? String((txError as { code?: unknown }).code || '').toLowerCase()
+              : '';
+          const canFallbackToBatch =
+            code.includes('unavailable') ||
+            code.includes('deadline-exceeded') ||
+            code.includes('aborted') ||
+            msg.includes('client is offline') ||
+            msg.includes('unavailable') ||
+            msg.includes('failed to fetch') ||
+            msg.includes('timeout') ||
+            msg.includes('network');
+          if (canFallbackToBatch) {
+            try {
+              finalResult = await runBatchFallback();
+            } catch (fallbackErr) {
+              rollbackOptimistic();
+              throw fallbackErr;
+            }
+          } else {
+            rollbackOptimistic();
+            throw txError;
+          }
+        }
+      }
+
+      if (finalResult.alreadyReceived) {
+        notify('info', `${finalResult.batteryName} pehle hi received mark ho chuki hai.`);
+        return;
+      }
+
+      setChargingTickets((prev) =>
+        prev.map((t) => (t.id === cleanId ? finalResult.nextTicket : t))
+      );
+      notify(
+        'success',
+        batteryId
+          ? `${finalResult.batteryName} marked received and ${
+              batteryPaymentStatus === 'paid' ? 'paid' : 'payment pending'
+            }.`
+          : 'Battery handed over & marked Paid.'
+      );
+      void logActivity({
+        category: 'charging',
+        action: 'charging_deliver',
+        title: 'Charging Battery Handed Over',
+        detail: finalResult.activityDetail,
+        refNo: finalResult.nextTicket.receiptNo,
+      });
+    } catch (error) {
       captureFirestoreError(error, OperationType.UPDATE, path);
-    });
+      notify(
+        'error',
+        `Pickup save nahi hua (cloud sync error): ${
+          error instanceof Error ? error.message : 'Dobara try karein.'
+        }`
+      );
+    }
   };
 
   const undoChargingBatteryHandover: ShopContextValue['undoChargingBatteryHandover'] = async (
@@ -3248,7 +3574,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const path = `shops/${activeUser.uid}/charging/${cleanId}`;
     const safeAmount = clampNumber(Number(amount), 0, 1000000);
     const safeNotes = sanitizeText(notes, FIELD_LIMITS.notes);
-    const ticket = chargingTickets.find((t) => t.id === cleanId);
+    const ticket = chargingTicketsRef.current.find((t) => t.id === cleanId);
     const existingBatteries = ticket?.batteries;
     const resolvedBatteries = ticket ? resolveChargingBatteries(ticket) : [];
     const updatedBatteries = existingBatteries?.length
@@ -3311,14 +3637,19 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       detail: `${ticket?.customerName || 'Customer'} · Amount ${safeAmount} · Payment: ${paymentStatus}${ticket && ticket.amount !== safeAmount ? ` (was ${ticket.amount})` : ''}`,
       refNo: ticket?.receiptNo || '',
     });
+    const isAlreadyDelivered = ticket?.status === 'delivered';
     updateDoc(doc(db, `shops/${activeUser.uid}/charging`, cleanId), {
       paymentStatus,
-      amount: safeAmount,
-      ...(updatedBatteries ? { batteries: updatedBatteries } : {}),
+      ...(isAlreadyDelivered ? {} : { amount: safeAmount }),
+      ...(!isAlreadyDelivered && updatedBatteries ? { batteries: updatedBatteries } : {}),
       ...(updatedBatteryStates ? { batteryStates: updatedBatteryStates } : {}),
       notes: safeNotes,
       updatedAt: serverTimestamp(),
     }).catch((error) => {
+      if (ticket) {
+        setChargingTickets((prev) => prev.map((t) => (t.id === cleanId ? ticket : t)));
+      }
+      notify('error', 'Charging update cloud mein save nahi hua — dobara try karein.');
       captureFirestoreError(error, OperationType.UPDATE, path);
     });
   };
@@ -3327,7 +3658,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const activeUser = await resolveActiveUser();
     const cleanId = sanitizeId(id);
     const path = `shops/${activeUser.uid}/charging/${cleanId}`;
-    const removed = chargingTickets.find((t) => t.id === cleanId);
+    const removed = chargingTicketsRef.current.find((t) => t.id === cleanId);
+    const prevSnapshot = chargingTicketsRef.current;
     setChargingTickets((prev) => prev.filter((t) => t.id !== cleanId));
     notify('info', 'Charging receipt deleted.');
     void logActivity({
@@ -3340,6 +3672,10 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       refNo: removed?.receiptNo || '',
     });
     deleteDoc(doc(db, `shops/${activeUser.uid}/charging`, cleanId)).catch((error) => {
+      if (removed) {
+        setChargingTickets(prevSnapshot);
+      }
+      notify('error', 'Charging bill delete nahi hua (cloud error) — dobara try karein.');
       captureFirestoreError(error, OperationType.DELETE, path);
     });
   };
@@ -3540,6 +3876,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     });
 
     setDoc(doc(db, `shops/${activeUser.uid}/tehzabSales`, id), payload).catch((error) => {
+      setTehzabSales((prev) => prev.filter((t) => t.id !== id));
+      notify('error', `Tehzab bill ${receiptNo} cloud mein save nahi hua — dobara try karein.`);
       captureFirestoreError(error, OperationType.CREATE, path);
     });
 
@@ -3712,6 +4050,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     });
 
     setDoc(doc(db, `shops/${activeUser.uid}/terminalSales`, id), payload).catch((error) => {
+      setTerminalSales((prev) => prev.filter((t) => t.id !== id));
+      notify('error', `Terminal bill ${receiptNo} cloud mein save nahi hua — dobara try karein.`);
       captureFirestoreError(error, OperationType.CREATE, path);
     });
 
@@ -4775,7 +5115,12 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       refNo: targetBill.receiptNo,
     });
 
+    const prevChargingSnapshot = chargingTicketsRef.current;
+    const prevCombinedSnapshot = combinedBillsRef.current;
     batch.commit().catch((error) => {
+      setChargingTickets(prevChargingSnapshot);
+      setCombinedBills(prevCombinedSnapshot);
+      notify('error', 'Combined bill pickup cloud mein save nahi hua — dobara try karein.');
       captureFirestoreError(error, OperationType.UPDATE, `shops/${uid}/combinedBills/${cleanBillId}`);
     });
   };
